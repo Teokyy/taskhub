@@ -1409,9 +1409,10 @@ def me(x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Dat
         if migrated:
             # Financial totals and task counts must always be requested with a room context.
             return {"user": account, "balance_kop": 0, "counts": {}}
-        # Public marketplace finance must never include room-scoped earnings.
+        # This branch is used only before room migration, when all ledger
+        # entries belong to the legacy single workspace.
         balance = conn.execute(
-            "SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=? AND room_id IS NULL",
+            "SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?",
             (account["id"],),
         ).fetchone()["n"]
         counts = {r["status"]: r["n"] for r in conn.execute("SELECT status,COUNT(*) n FROM tasks WHERE room_id IS NULL AND assignee_id=? GROUP BY status", (account["id"],))}
