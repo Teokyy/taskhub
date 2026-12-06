@@ -1670,7 +1670,11 @@ def delete_market_subscription(category_id: int, x_telegram_init_data: str = Hea
 def market_profile(x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
     account = user(x_telegram_init_data)
     with connect() as conn:
-        balance = conn.execute("SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?", (account["id"],)).fetchone()["n"]
+        # The public marketplace profile must not expose earnings from private rooms.
+        balance = conn.execute(
+            "SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=? AND room_id IS NULL",
+            (account["id"],),
+        ).fetchone()["n"]
         counts = {r["status"]: r["n"] for r in conn.execute(
             "SELECT status,COUNT(*) n FROM tasks WHERE room_id IS NULL AND assignee_id=? GROUP BY status", (account["id"],)
         )}
