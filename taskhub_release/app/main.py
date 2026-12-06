@@ -1409,7 +1409,11 @@ def me(x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Dat
         if migrated:
             # Financial totals and task counts must always be requested with a room context.
             return {"user": account, "balance_kop": 0, "counts": {}}
-        balance = conn.execute("SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?", (account["id"],)).fetchone()["n"]
+        # Public marketplace finance must never include room-scoped earnings.
+        balance = conn.execute(
+            "SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=? AND room_id IS NULL",
+            (account["id"],),
+        ).fetchone()["n"]
         counts = {r["status"]: r["n"] for r in conn.execute("SELECT status,COUNT(*) n FROM tasks WHERE room_id IS NULL AND assignee_id=? GROUP BY status", (account["id"],))}
     return {"user": account, "balance_kop": balance, "counts": counts}
 
@@ -1873,9 +1877,14 @@ def save_courier_profile(data: CourierProfileIn, x_telegram_init_data: str = Hea
 def market_ledger(x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
     account = user(x_telegram_init_data)
     with connect() as conn:
-        balance = conn.execute("SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?", (account["id"],)).fetchone()["n"]
+        # Keep the public profile and ledger isolated from room finances.
+        balance = conn.execute(
+            "SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=? AND room_id IS NULL",
+            (account["id"],),
+        ).fetchone()["n"]
         rows = conn.execute(
-            "SELECT l.*,t.title FROM ledger l LEFT JOIN tasks t ON t.id=l.task_id WHERE l.user_id=? ORDER BY l.id DESC",
+            """SELECT l.*,t.title FROM ledger l LEFT JOIN tasks t ON t.id=l.task_id
+               WHERE l.user_id=? AND l.room_id IS NULL ORDER BY l.id DESC""",
             (account["id"],),
         ).fetchall()
     return {"balance_kop": balance, "entries": [dict(r) for r in rows]}
