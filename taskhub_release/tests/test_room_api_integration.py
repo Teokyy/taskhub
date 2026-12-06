@@ -469,6 +469,28 @@ class RoomApiIntegrationTests(unittest.TestCase):
 
 
 
+    def test_marketplace_finance_excludes_room_ledger_entries(self):
+        owner = self.headers("owner-token")
+        worker = self.headers("worker-token")
+        room_id = self.client.get("/api/rooms", headers=owner).json()[0]["id"]
+        worker_id = self.accounts["worker-token"]["id"]
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO ledger(user_id,task_id,room_id,amount_kop,kind,note) VALUES(?,NULL,?,?,?,?)",
+                (worker_id, room_id, 9900, "task_earning", "private room earning"),
+            )
+            conn.execute(
+                "INSERT INTO ledger(user_id,task_id,room_id,amount_kop,kind,note) VALUES(?,NULL,NULL,?,?,?)",
+                (worker_id, 2500, "market_earning", "public marketplace earning"),
+            )
+
+        profile = self.client.get("/api/market/profile", headers=worker).json()
+        finance = self.client.get("/api/market/ledger", headers=worker).json()
+        self.assertEqual(profile["balance_kop"], 2500)
+        self.assertEqual(finance["balance_kop"], 2500)
+        self.assertEqual(len(finance["entries"]), 1)
+        self.assertEqual(finance["entries"][0]["kind"], "market_earning")
+
     def test_executor_refusal_returns_task_without_releasing_budget(self):
         owner = self.headers("owner-token")
         worker = self.headers("worker-token")
