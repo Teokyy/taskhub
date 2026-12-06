@@ -76,7 +76,7 @@ class RoomMigrationTests(unittest.TestCase):
         before = migration.snapshot(conn)
         conn.execute("UPDATE tasks SET status='changed' WHERE id=13")
         after = migration.snapshot(conn)
-        self.assertEqual(before["tasks"]["rows"], after["tasks"]["rows"])
+        self.assertEqual(before["tables"]["tasks"]["rows"], after["tables"]["tasks"]["rows"])
         self.assertEqual(before["ledger_sum_kop"], after["ledger_sum_kop"])
         self.assertNotEqual(before, after)
 
