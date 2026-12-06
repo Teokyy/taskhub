@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from app import db, main, room_task_actions
+from app import db, main
+from app.auth import create_taskhub_session
 import importlib.util
 
 MIGRATION_PATH = Path(__file__).resolve().parents[1] / "scripts" / "migrate_to_rooms.py"
@@ -489,10 +490,11 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.post(
             f"/api/rooms/{room_id}/tasks/{task_id}/claim", headers=worker
         ).status_code, 200)
-        with patch.object(room_task_actions, "_account",
-                          return_value=self.accounts["worker-token"]):
+        session = create_taskhub_session(202, "test-bot-token")
+        with patch.dict("os.environ", {"BOT_TOKEN": "test-bot-token", "DEV_MODE": "false"}):
             refused = self.client.post(
-                f"/api/rooms/{room_id}/tasks/{task_id}/refuse", headers=worker
+                f"/api/rooms/{room_id}/tasks/{task_id}/refuse",
+                headers=self.headers(session),
             )
         self.assertEqual(refused.status_code, 200, refused.text)
         with db.connect() as conn:
