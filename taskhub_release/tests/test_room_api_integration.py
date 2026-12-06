@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from app import db, main
+from app import db, main, room_task_actions
 from app.auth import create_taskhub_session
 import importlib.util
 
@@ -490,6 +490,22 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertEqual(finance["balance_kop"], 2500)
         self.assertEqual(len(finance["entries"]), 1)
         self.assertEqual(finance["entries"][0]["kind"], "market_earning")
+
+    def test_room_task_auth_preserves_moderator_role_on_fresh_init_data(self):
+        env = {
+            "BOT_TOKEN": "test-bot-token",
+            "DEV_MODE": "false",
+            "ADMIN_TELEGRAM_IDS": "",
+            "MODERATOR_TELEGRAM_IDS": "303",
+        }
+        with patch.object(room_task_actions, "getenv", side_effect=lambda key, default="": env.get(key, default)), \
+             patch.object(room_task_actions, "verify_telegram_init_data",
+                          return_value={"id": 303, "first_name": "Reviewer"}):
+            account = room_task_actions._account("valid-telegram-init-data")
+        self.assertEqual(account["role"], "moderator")
+        with db.connect() as conn:
+            row = conn.execute("SELECT role FROM users WHERE telegram_id=303").fetchone()
+        self.assertEqual(row["role"], "moderator")
 
     def test_executor_refusal_returns_task_without_releasing_budget(self):
         owner = self.headers("owner-token")
