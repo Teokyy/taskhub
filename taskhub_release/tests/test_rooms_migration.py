@@ -46,10 +46,18 @@ class RoomMigrationTests(unittest.TestCase):
 
     def test_migration_preserves_rows_and_money_and_assigns_one_room(self):
         conn = self.make_legacy_db()
-        before = migration.snapshot(conn)
+        original_tables = migration.table_names(conn)
+        original_columns = {
+            table: [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
+            for table in original_tables
+        }
+        before = migration.snapshot(conn, tables=original_tables, column_map=original_columns)
         outcome = migration.migrate(conn)
         self.assertEqual(outcome["status"], "migrated")
-        self.assertEqual(before, migration.snapshot(conn))
+        self.assertEqual(
+            before,
+            migration.snapshot(conn, tables=original_tables, column_map=original_columns),
+        )
         room_id = outcome["legacy_room_id"]
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM rooms").fetchone()[0], 1)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM room_members").fetchone()[0], 2)
@@ -62,6 +70,15 @@ class RoomMigrationTests(unittest.TestCase):
         stage = conn.execute("SELECT budget_reserved_kop,budget_spent_kop FROM stages WHERE id=11").fetchone()
         self.assertEqual(tuple(project), (0, 0))
         self.assertEqual(tuple(stage), (0, 0))
+
+    def test_snapshot_detects_changed_values_with_unchanged_counts_and_totals(self):
+        conn = self.make_legacy_db()
+        before = migration.snapshot(conn)
+        conn.execute("UPDATE tasks SET status='changed' WHERE id=13")
+        after = migration.snapshot(conn)
+        self.assertEqual(before["tasks"]["rows"], after["tasks"]["rows"])
+        self.assertEqual(before["ledger_sum_kop"], after["ledger_sum_kop"])
+        self.assertNotEqual(before, after)
 
     def test_migration_is_idempotent(self):
         conn = self.make_legacy_db()
