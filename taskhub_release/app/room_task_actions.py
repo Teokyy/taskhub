@@ -47,7 +47,16 @@ def _account(init_data: str) -> dict:
         for value in getenv("ADMIN_TELEGRAM_IDS", "").split(",")
         if value.strip().isdigit()
     }
-    role = "admin" if telegram_id in admin_ids or (dev_mode and telegram_id == 999000) else "helper"
+    moderator_ids = {
+        int(value.strip())
+        for value in getenv("MODERATOR_TELEGRAM_IDS", "").split(",")
+        if value.strip().isdigit()
+    }
+    role = (
+        "admin" if telegram_id in admin_ids or (dev_mode and telegram_id == 999000)
+        else "moderator" if telegram_id in moderator_ids
+        else "helper"
+    )
     with connect() as conn:
         conn.execute(
             """INSERT INTO users(telegram_id,username,first_name,role,photo_url)
