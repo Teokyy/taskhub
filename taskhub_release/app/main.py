@@ -1671,8 +1671,10 @@ def market_profile(x_telegram_init_data: str = Header(default="", alias="X-Teleg
     account = user(x_telegram_init_data)
     with connect() as conn:
         # The public marketplace profile must not expose earnings from private rooms.
+        ledger_columns = {row["name"] for row in conn.execute("PRAGMA table_info(ledger)")}
+        ledger_scope = " AND room_id IS NULL" if "room_id" in ledger_columns else ""
         balance = conn.execute(
-            "SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=? AND room_id IS NULL",
+            f"SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?{ledger_scope}",
             (account["id"],),
         ).fetchone()["n"]
         counts = {r["status"]: r["n"] for r in conn.execute(
@@ -1881,14 +1883,18 @@ def save_courier_profile(data: CourierProfileIn, x_telegram_init_data: str = Hea
 def market_ledger(x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
     account = user(x_telegram_init_data)
     with connect() as conn:
-        # Keep the public profile and ledger isolated from room finances.
+        # Keep the public profile and ledger isolated from room finances when
+        # the room schema is installed; retain compatibility with pre-room DBs.
+        ledger_columns = {row["name"] for row in conn.execute("PRAGMA table_info(ledger)")}
+        ledger_scope = " AND l.room_id IS NULL" if "room_id" in ledger_columns else ""
+        balance_scope = " AND room_id IS NULL" if "room_id" in ledger_columns else ""
         balance = conn.execute(
-            "SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=? AND room_id IS NULL",
+            f"SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?{balance_scope}",
             (account["id"],),
         ).fetchone()["n"]
         rows = conn.execute(
-            """SELECT l.*,t.title FROM ledger l LEFT JOIN tasks t ON t.id=l.task_id
-               WHERE l.user_id=? AND l.room_id IS NULL ORDER BY l.id DESC""",
+            f"""SELECT l.*,t.title FROM ledger l LEFT JOIN tasks t ON t.id=l.task_id
+                WHERE l.user_id=?{ledger_scope} ORDER BY l.id DESC""",
             (account["id"],),
         ).fetchall()
     return {"balance_kop": balance, "entries": [dict(r) for r in rows]}
