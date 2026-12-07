@@ -52,6 +52,17 @@ class RoomServiceTests(unittest.TestCase):
             require_member(self.conn, self.room, 99)
         self.assertEqual(err.exception.status_code, 403)
 
+    def test_archived_room_is_not_accessible_to_existing_members(self):
+        self.conn.execute(
+            "UPDATE rooms SET archived_at=CURRENT_TIMESTAMP WHERE id=?", (self.room,)
+        )
+        for guard in (require_member, require_admin):
+            with self.subTest(guard=guard.__name__):
+                with self.assertRaises(RoomError) as err:
+                    guard(self.conn, self.room, 1)
+                self.assertEqual(err.exception.status_code, 403)
+        self.assertEqual(list_rooms(self.conn, 1), [])
+
     def test_room_list_is_membership_scoped(self):
         self.assertEqual(len(list_rooms(self.conn, 2)), 1)
         self.assertEqual(list_rooms(self.conn, 2)[0]["id"], self.room)
