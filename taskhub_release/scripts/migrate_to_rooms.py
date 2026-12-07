@@ -8,6 +8,7 @@ must be stopped for the final cutover.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -248,16 +249,53 @@ def migrate(conn: sqlite3.Connection) -> dict:
     return {"status": "migrated", "version": SCHEMA_VERSION, "legacy_room_id": room_id}
 
 
-def snapshot(conn: sqlite3.Connection) -> dict:
-    result = {}
-    for table in sorted(REQUIRED_TABLES):
-        result[table] = conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
-    result["ledger_sum_kop"] = conn.execute(
-        "SELECT COALESCE(SUM(amount_kop),0) FROM ledger"
-    ).fetchone()[0]
-    result["payout_sum_kop"] = conn.execute(
-        "SELECT COALESCE(SUM(amount_kop),0) FROM payouts"
-    ).fetchone()[0]
+def snapshot(
+    conn: sqlite3.Connection,
+    tables: set[str] | None = None,
+    column_map: dict[str, list[str]] | None = None,
+) -> dict:
+    """Capture exact legacy table contents plus financial totals.
+
+    column_map lets the post-migration check compare only columns that existed
+    before migration, while the backup-vs-target check compares every column.
+    """
+    selected_tables = set(tables or REQUIRED_TABLES)
+    existing = table_names(conn)
+    missing = selected_tables - existing
+    if missing:
+        raise RuntimeError(f"Cannot snapshot missing tables: {sorted(missing)}")
+
+    result = {"tables": {}}
+    for table in sorted(selected_tables):
+        info = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+        available = [row[1] for row in info]
+        selected_columns = (column_map or {}).get(table, available)
+        if not selected_columns or any(name not in available for name in selected_columns):
+            raise RuntimeError(f"Cannot snapshot columns for table {table}")
+        primary_key = [row[1] for row in sorted(info, key=lambda row: row[5]) if row[5]]
+        order = primary_key or ["rowid"]
+        quoted_columns = ",".join('"' + name.replace('"', '""') + '"' for name in selected_columns)
+        order_sql = ",".join('"' + name.replace('"', '""') + '"' for name in order)
+        cursor = conn.execute(
+            f'SELECT {quoted_columns} FROM "{table}" ORDER BY {order_sql}'
+        )
+        digest = hashlib.sha256()
+        digest.update(json.dumps(selected_columns, ensure_ascii=False).encode("utf-8"))
+        count = 0
+        for row in cursor:
+            values = [value.hex() if isinstance(value, bytes) else value for value in row]
+            digest.update(json.dumps(values, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
+            digest.update(b"\\n")
+            count += 1
+        result["tables"][table] = {"rows": count, "sha256": digest.hexdigest()}
+
+    if {"ledger", "payouts"}.issubset(selected_tables):
+        result["ledger_sum_kop"] = conn.execute(
+            "SELECT COALESCE(SUM(amount_kop),0) FROM ledger"
+        ).fetchone()[0]
+        result["payout_sum_kop"] = conn.execute(
+            "SELECT COALESCE(SUM(amount_kop),0) FROM payouts"
+        ).fetchone()[0]
     return result
 
 
@@ -284,9 +322,13 @@ def main() -> int:
         # pre-migration row counts and financial totals.
         with sqlite3.connect(str(db_path)) as target:
             verify_database(target)
+            target_tables = table_names(target)
             with sqlite3.connect(str(backup_path)) as backup:
-                if snapshot(target) != snapshot(backup):
-                    raise SystemExit("Target DB differs from verified backup; refusing migration")
+                backup_tables = table_names(backup)
+                if target_tables != backup_tables:
+                    raise SystemExit("Target DB and verified backup have different table sets; refusing migration")
+                if snapshot(target, tables=target_tables) != snapshot(backup, tables=backup_tables):
+                    raise SystemExit("Target DB contents differ from verified backup; refusing migration")
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         safety_copy = db_path.with_name(db_path.name + f".pre-rooms-{stamp}.copy")
         source = sqlite3.connect(str(db_path), timeout=30)
@@ -302,9 +344,14 @@ def main() -> int:
         conn.execute("PRAGMA foreign_keys=ON")
         try:
             conn.execute("BEGIN IMMEDIATE")
-            before = snapshot(conn)
+            original_tables = table_names(conn)
+            original_columns = {
+                table: [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
+                for table in original_tables
+            }
+            before = snapshot(conn, tables=original_tables, column_map=original_columns)
             outcome = migrate(conn)
-            after = snapshot(conn)
+            after = snapshot(conn, tables=original_tables, column_map=original_columns)
             if before != after:
                 raise RuntimeError(f"Legacy row/financial snapshot changed: {before} != {after}")
             integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]

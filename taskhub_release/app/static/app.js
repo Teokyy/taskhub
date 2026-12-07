@@ -51,20 +51,12 @@ async function establishSession(){
   try{sessionStorage.setItem('taskhub_session',session.token)}catch{}
   return;
  }
- // Fallback is only for WebViews that do not provide initData on reopen.
+ // A cached signed session may authenticate API calls, but must never be
+ // exchanged for a fresh session. Only new Telegram initData can mint one.
  let cached='';
  try{cached=sessionStorage.getItem('taskhub_session')||''}catch{}
  if(!cached)throw Error('Telegram не передал initData и сохранённой сессии нет. Открой TaskHub через кнопку бота.');
  headers['X-Telegram-Init-Data']=cached;
- try{
-  const session=await api('/session',{method:'POST'});
-  if(!session?.token)throw Error('Сервер не обновил сессию TaskHub [POST /session]');
-  headers['X-Telegram-Init-Data']=session.token;
-  try{sessionStorage.setItem('taskhub_session',session.token)}catch{}
- }catch(error){
-  try{sessionStorage.removeItem('taskhub_session')}catch{}
-  throw error;
- }
 }
 function persistRoom(id){try{sessionStorage.setItem('taskhub_room_id',String(id))}catch{}}
 async function loadRooms(){

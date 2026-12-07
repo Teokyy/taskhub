@@ -1409,7 +1409,12 @@ def me(x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Dat
         if migrated:
             # Financial totals and task counts must always be requested with a room context.
             return {"user": account, "balance_kop": 0, "counts": {}}
-        balance = conn.execute("SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?", (account["id"],)).fetchone()["n"]
+        # This branch is used only before room migration, when all ledger
+        # entries belong to the legacy single workspace.
+        balance = conn.execute(
+            "SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?",
+            (account["id"],),
+        ).fetchone()["n"]
         counts = {r["status"]: r["n"] for r in conn.execute("SELECT status,COUNT(*) n FROM tasks WHERE room_id IS NULL AND assignee_id=? GROUP BY status", (account["id"],))}
     return {"user": account, "balance_kop": balance, "counts": counts}
 
@@ -1666,7 +1671,13 @@ def delete_market_subscription(category_id: int, x_telegram_init_data: str = Hea
 def market_profile(x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
     account = user(x_telegram_init_data)
     with connect() as conn:
-        balance = conn.execute("SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?", (account["id"],)).fetchone()["n"]
+        # The public marketplace profile must not expose earnings from private rooms.
+        ledger_columns = {row["name"] for row in conn.execute("PRAGMA table_info(ledger)")}
+        ledger_scope = " AND room_id IS NULL" if "room_id" in ledger_columns else ""
+        balance = conn.execute(
+            f"SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?{ledger_scope}",
+            (account["id"],),
+        ).fetchone()["n"]
         counts = {r["status"]: r["n"] for r in conn.execute(
             "SELECT status,COUNT(*) n FROM tasks WHERE room_id IS NULL AND assignee_id=? GROUP BY status", (account["id"],)
         )}
@@ -1873,9 +1884,18 @@ def save_courier_profile(data: CourierProfileIn, x_telegram_init_data: str = Hea
 def market_ledger(x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
     account = user(x_telegram_init_data)
     with connect() as conn:
-        balance = conn.execute("SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?", (account["id"],)).fetchone()["n"]
+        # Keep the public profile and ledger isolated from room finances when
+        # the room schema is installed; retain compatibility with pre-room DBs.
+        ledger_columns = {row["name"] for row in conn.execute("PRAGMA table_info(ledger)")}
+        ledger_scope = " AND l.room_id IS NULL" if "room_id" in ledger_columns else ""
+        balance_scope = " AND room_id IS NULL" if "room_id" in ledger_columns else ""
+        balance = conn.execute(
+            f"SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?{balance_scope}",
+            (account["id"],),
+        ).fetchone()["n"]
         rows = conn.execute(
-            "SELECT l.*,t.title FROM ledger l LEFT JOIN tasks t ON t.id=l.task_id WHERE l.user_id=? ORDER BY l.id DESC",
+            f"""SELECT l.*,t.title FROM ledger l LEFT JOIN tasks t ON t.id=l.task_id
+                WHERE l.user_id=?{ledger_scope} ORDER BY l.id DESC""",
             (account["id"],),
         ).fetchall()
     return {"balance_kop": balance, "entries": [dict(r) for r in rows]}

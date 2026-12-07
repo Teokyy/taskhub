@@ -19,7 +19,8 @@ def require_member(conn: sqlite3.Connection, room_id: int, user_id: int) -> sqli
     row = conn.execute(
         """SELECT rm.*,r.name room_name,r.owner_id
            FROM room_members rm JOIN rooms r ON r.id=rm.room_id
-           WHERE rm.room_id=? AND rm.user_id=? AND rm.left_at IS NULL""",
+           WHERE rm.room_id=? AND rm.user_id=? AND rm.left_at IS NULL
+             AND r.archived_at IS NULL""",
         (room_id, user_id),
     ).fetchone()
     if not row:

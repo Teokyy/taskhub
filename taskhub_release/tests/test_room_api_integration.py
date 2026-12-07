@@ -7,6 +7,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from app import db, main, room_task_actions
+from app.auth import create_taskhub_session
 import importlib.util
 
 MIGRATION_PATH = Path(__file__).resolve().parents[1] / "scripts" / "migrate_to_rooms.py"
@@ -468,6 +469,44 @@ class RoomApiIntegrationTests(unittest.TestCase):
 
 
 
+    def test_marketplace_finance_excludes_room_ledger_entries(self):
+        owner = self.headers("owner-token")
+        worker = self.headers("worker-token")
+        room_id = self.client.get("/api/rooms", headers=owner).json()[0]["id"]
+        worker_id = self.accounts["worker-token"]["id"]
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO ledger(user_id,task_id,room_id,amount_kop,kind,note) VALUES(?,NULL,?,?,?,?)",
+                (worker_id, room_id, 9900, "task_earning", "private room earning"),
+            )
+            conn.execute(
+                "INSERT INTO ledger(user_id,task_id,room_id,amount_kop,kind,note) VALUES(?,NULL,NULL,?,?,?)",
+                (worker_id, 2500, "market_earning", "public marketplace earning"),
+            )
+
+        profile = self.client.get("/api/market/profile", headers=worker).json()
+        finance = self.client.get("/api/market/ledger", headers=worker).json()
+        self.assertEqual(profile["balance_kop"], 2500)
+        self.assertEqual(finance["balance_kop"], 2500)
+        self.assertEqual(len(finance["entries"]), 1)
+        self.assertEqual(finance["entries"][0]["kind"], "market_earning")
+
+    def test_room_task_auth_preserves_moderator_role_on_fresh_init_data(self):
+        env = {
+            "BOT_TOKEN": "test-bot-token",
+            "DEV_MODE": "false",
+            "ADMIN_TELEGRAM_IDS": "",
+            "MODERATOR_TELEGRAM_IDS": "303",
+        }
+        with patch.object(room_task_actions, "getenv", side_effect=lambda key, default="": env.get(key, default)), \
+             patch.object(room_task_actions, "verify_telegram_init_data",
+                          return_value={"id": 303, "first_name": "Reviewer"}):
+            account = room_task_actions._account("valid-telegram-init-data")
+        self.assertEqual(account["role"], "moderator")
+        with db.connect() as conn:
+            row = conn.execute("SELECT role FROM users WHERE telegram_id=303").fetchone()
+        self.assertEqual(row["role"], "moderator")
+
     def test_executor_refusal_returns_task_without_releasing_budget(self):
         owner = self.headers("owner-token")
         worker = self.headers("worker-token")
@@ -489,10 +528,11 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.post(
             f"/api/rooms/{room_id}/tasks/{task_id}/claim", headers=worker
         ).status_code, 200)
-        with patch.object(room_task_actions, "_account",
-                          return_value=self.accounts["worker-token"]):
+        session = create_taskhub_session(202, "test-bot-token")
+        with patch.dict("os.environ", {"BOT_TOKEN": "test-bot-token", "DEV_MODE": "false"}):
             refused = self.client.post(
-                f"/api/rooms/{room_id}/tasks/{task_id}/refuse", headers=worker
+                f"/api/rooms/{room_id}/tasks/{task_id}/refuse",
+                headers=self.headers(session),
             )
         self.assertEqual(refused.status_code, 200, refused.text)
         with db.connect() as conn:

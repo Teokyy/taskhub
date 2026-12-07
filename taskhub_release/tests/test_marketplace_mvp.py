@@ -53,6 +53,17 @@ class MarketplaceMvpTests(unittest.TestCase):
         self.assertIn("rating_average", payload)
         self.assertIn("achievements", payload)
 
+    def test_legacy_me_endpoint_keeps_working_before_room_migration(self):
+        executor_id = self.accounts["executor"]["id"]
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO ledger(user_id,amount_kop,kind,note) VALUES(?,?,?,?)",
+                (executor_id, 4200, "task_earning", "legacy earning"),
+            )
+        response = self.client.get("/api/me", headers=self.headers("executor"))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["balance_kop"], 4200)
+
     def test_session_endpoint_issues_signed_session_after_authentication(self):
         with patch.dict("os.environ", {"BOT_TOKEN": "123456:TEST_TOKEN"}):
             response = self.client.post("/api/session", headers=self.headers("customer"))
