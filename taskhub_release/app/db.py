@@ -338,6 +338,9 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_responses_task_status ON responses(task_id,status,created_at);
             CREATE INDEX IF NOT EXISTS idx_messages_chat_created ON messages(chat_id,created_at);
+            CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id,id);
+            CREATE INDEX IF NOT EXISTS idx_messages_unread_chat_sender
+                ON messages(chat_id,sender_id) WHERE read_at IS NULL;
             CREATE INDEX IF NOT EXISTS idx_subscriptions_category ON subscriptions(category_id);
             CREATE INDEX IF NOT EXISTS idx_category_requests_status_created ON category_requests(status,created_at);
             CREATE INDEX IF NOT EXISTS idx_task_history_task_changed ON task_history(task_id,changed_at);
