@@ -171,6 +171,16 @@ class RoomApiIntegrationTests(unittest.TestCase):
         details = " ".join(row["detail"] for row in plan)
         self.assertIn("idx_tasks_room_moderation_queue", details)
 
+    def test_room_invite_listing_uses_composite_index(self):
+        with db.connect() as conn:
+            plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT id,expires_at,max_uses,uses_count,revoked_at,created_at
+                   FROM room_invites WHERE room_id=? ORDER BY id DESC LIMIT 30""",
+                (1,),
+            ).fetchall()
+        details = " ".join(row["detail"] for row in plan)
+        self.assertIn("idx_room_invites_room_id_id", details)
+
     def test_room_project_stage_and_ledger_queries_use_room_indexes(self):
         with db.connect() as conn:
             project_plan = " ".join(
