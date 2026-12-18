@@ -337,6 +337,8 @@ def init_db():
                 channel TEXT NOT NULL DEFAULT 'telegram'
             );
             CREATE INDEX IF NOT EXISTS idx_responses_task_status ON responses(task_id,status,created_at);
+            CREATE INDEX IF NOT EXISTS idx_ledger_user_id ON ledger(user_id,id DESC);
+            CREATE INDEX IF NOT EXISTS idx_task_criteria_task_position ON task_criteria(task_id,position,id);
             CREATE INDEX IF NOT EXISTS idx_messages_chat_created ON messages(chat_id,created_at);
             CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id,id);
             CREATE INDEX IF NOT EXISTS idx_messages_unread_chat_sender
