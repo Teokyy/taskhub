@@ -837,6 +837,28 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertIn("idx_room_members_user", user_rooms_plan)
 
 
+    def test_room_task_list_filters_use_composite_indexes(self):
+        with db.connect() as conn:
+            mine_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT * FROM tasks WHERE room_id=?
+                       AND (created_by=? OR assignee_id=?) ORDER BY id DESC""",
+                    (1, 2, 2),
+                ).fetchall()
+            )
+            available_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT * FROM tasks WHERE room_id=?
+                       AND status='available' AND moderation_status='approved'
+                       ORDER BY id DESC""",
+                    (1,),
+                ).fetchall()
+            )
+        self.assertIn("idx_tasks_room_creator_status", mine_plan)
+        self.assertIn("idx_tasks_room_assignee_status", mine_plan)
+        self.assertIn("idx_market_tasks_feed", available_plan)
+
+
 
 if __name__ == "__main__":
     unittest.main()
