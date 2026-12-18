@@ -59,7 +59,6 @@ def connect():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 
@@ -72,6 +71,9 @@ def _add_column(conn, table, definition):
 
 def init_db():
     with connect() as conn:
+        # WAL is persistent database configuration: set it during initialization,
+        # not on every short-lived connection (which can contend for the write lock).
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS telegram_room_links(
