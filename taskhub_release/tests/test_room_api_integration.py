@@ -859,6 +859,25 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertIn("idx_market_tasks_feed", available_plan)
 
 
+    def test_room_review_queue_uses_task_and_submission_indexes(self):
+        with db.connect() as conn:
+            plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT t.*,u.first_name assignee_name,
+                              s.id submission_id,s.body submission,s.created_at submitted_at
+                       FROM tasks t JOIN users u ON u.id=t.assignee_id
+                       LEFT JOIN submissions s ON s.id=(
+                           SELECT MAX(id) FROM submissions WHERE task_id=t.id
+                       )
+                       WHERE t.room_id=? AND t.created_by=? AND t.status='submitted'
+                       ORDER BY t.id""",
+                    (1, 2),
+                ).fetchall()
+            )
+        self.assertIn("idx_tasks_room_creator_status", plan)
+        self.assertIn("idx_submissions_task", plan)
+
+
 
 if __name__ == "__main__":
     unittest.main()
