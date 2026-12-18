@@ -107,6 +107,18 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertIn("idx_tasks_room_assignee_status", assignee_plan)
         self.assertIn("idx_tasks_room_creator_status", creator_plan)
 
+    def test_room_moderation_queue_uses_composite_index(self):
+        with db.connect() as conn:
+            plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT t.*,u.first_name creator_name,u.username creator_username
+                   FROM tasks t LEFT JOIN users u ON u.id=t.created_by
+                   WHERE t.room_id=? AND t.status='pending'
+                     AND t.moderation_status='pending' ORDER BY t.created_at,t.id""",
+                (1,),
+            ).fetchall()
+        details = " ".join(row["detail"] for row in plan)
+        self.assertIn("idx_tasks_room_moderation_queue", details)
+
     def test_room_project_stage_task_acceptance_and_ledger(self):
         owner = self.headers("owner-token")
         worker = self.headers("worker-token")
