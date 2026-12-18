@@ -51,6 +51,32 @@ class RoomApiIntegrationTests(unittest.TestCase):
     def headers(self, token):
         return {"X-Telegram-Init-Data": token}
 
+    def test_telegram_auth_skips_unchanged_user_update(self):
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO users(telegram_id,username,first_name,role) VALUES(404,'auth-user','Auth','helper')"
+            )
+            conn.execute("CREATE TABLE user_update_probe(count INTEGER NOT NULL)")
+            conn.execute(
+                """CREATE TRIGGER record_user_update AFTER UPDATE ON users
+                   BEGIN INSERT INTO user_update_probe(count) VALUES(1); END"""
+            )
+
+        telegram_user = {"id": 404, "username": "auth-user", "first_name": "Auth"}
+        with patch.object(main, "verify_telegram_init_data", return_value=telegram_user):
+            with patch.dict("os.environ", {
+                "BOT_TOKEN": "test-token",
+                "ADMIN_TELEGRAM_IDS": "",
+                "MODERATOR_TELEGRAM_IDS": "",
+                "DEV_MODE": "false",
+            }):
+                account = main.current_user("valid-telegram-init-data")
+
+        self.assertEqual(account["telegram_id"], 404)
+        with db.connect() as conn:
+            updates = conn.execute("SELECT COUNT(*) FROM user_update_probe").fetchone()[0]
+        self.assertEqual(updates, 0)
+
     def test_global_categories_api_survives_room_migration(self):
         # The marketplace category tree is account-global, not room-scoped.
         # It must remain available after the legacy room migration creates
