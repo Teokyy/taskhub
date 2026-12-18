@@ -458,8 +458,13 @@ class ModerationIn(BaseModel):
 
 def ensure_rooms_schema(conn):
     required = {"rooms", "room_members", "room_payout_settings", "room_invites"}
+    # Only inspect the small set of schema objects needed for the readiness
+    # decision instead of materializing every table name on every room request.
+    schema_names = required | {"schema_migrations"}
+    placeholders = ",".join("?" for _ in schema_names)
     found = {row["name"] for row in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'"
+        f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})",
+        tuple(schema_names),
     )}
     from scripts.migrate_to_rooms import create_schema, SCHEMA_VERSION
 
