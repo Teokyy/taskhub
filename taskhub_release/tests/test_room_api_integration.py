@@ -74,6 +74,27 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503, response.text)
         self.assertIn("ожидается 5", response.text)
 
+    def test_work_mode_task_lookups_use_composite_indexes(self):
+        with db.connect() as conn:
+            assignee_plan = " ".join(
+                str(value) for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT id FROM tasks
+                       WHERE room_id=? AND assignee_id=? AND status IN ('in_progress','revision')
+                       LIMIT 1""",
+                    (1, 2),
+                ).fetchone()
+            )
+            creator_plan = " ".join(
+                str(value) for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT id FROM tasks
+                       WHERE room_id=? AND created_by=? AND status IN ('submitted','revision')
+                       LIMIT 1""",
+                    (1, 2),
+                ).fetchone()
+            )
+        self.assertIn("idx_tasks_room_assignee_status", assignee_plan)
+        self.assertIn("idx_tasks_room_creator_status", creator_plan)
+
     def test_room_project_stage_task_acceptance_and_ledger(self):
         owner = self.headers("owner-token")
         worker = self.headers("worker-token")
