@@ -859,7 +859,7 @@ class RoomApiIntegrationTests(unittest.TestCase):
             )
         self.assertIn("idx_tasks_room_creator_id", mine_plan)
         self.assertIn("idx_tasks_room_assignee_id", mine_plan)
-        self.assertIn("idx_market_tasks_feed", available_plan)
+        self.assertIn("idx_tasks_room_status", available_plan)
 
 
     def test_room_review_queue_uses_task_and_submission_indexes(self):
