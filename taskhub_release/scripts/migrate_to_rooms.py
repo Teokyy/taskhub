@@ -245,6 +245,10 @@ def migrate(conn: sqlite3.Connection) -> dict:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_assignee_status ON tasks(room_id,assignee_id,status)")
     if {"room_id", "created_by", "status"}.issubset(task_columns):
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_creator_status ON tasks(room_id,created_by,status)")
+    if {"room_id", "assignee_id"}.issubset(task_columns):
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_assignee_id ON tasks(room_id,assignee_id,id DESC)")
+    if {"room_id", "created_by"}.issubset(task_columns):
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_creator_id ON tasks(room_id,created_by,id DESC)")
     if {"room_id", "status", "moderation_status", "created_at"}.issubset(task_columns):
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_moderation_queue ON tasks(room_id,status,moderation_status,created_at,id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ledger_room_user ON ledger(room_id,user_id,id)")
