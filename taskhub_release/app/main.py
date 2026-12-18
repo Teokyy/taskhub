@@ -1381,7 +1381,11 @@ def current_user(init_data: str):
             """INSERT INTO users(telegram_id, username, first_name, role, photo_url) VALUES(?,?,?,?,?)
             ON CONFLICT(telegram_id) DO UPDATE SET
                 username=excluded.username, first_name=excluded.first_name, role=excluded.role,
-                photo_url=COALESCE(excluded.photo_url, users.photo_url)""",
+                photo_url=COALESCE(excluded.photo_url, users.photo_url)
+            WHERE users.username IS NOT excluded.username
+               OR users.first_name IS NOT excluded.first_name
+               OR users.role IS NOT excluded.role
+               OR (excluded.photo_url IS NOT NULL AND users.photo_url IS NOT excluded.photo_url)""",
             (telegram_id, telegram_user.get("username"), telegram_user.get("first_name", ""), role, telegram_user.get("photo_url")),
         )
         return dict(conn.execute("SELECT * FROM users WHERE telegram_id=?", (telegram_id,)).fetchone())
