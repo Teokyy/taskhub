@@ -43,24 +43,31 @@ QUALITY_FACTORS = {"acceptable": 0.9, "good": 1.0, "excellent": 1.1, "outstandin
 async def expire_overdue_tasks():
     while True:
         try:
+            notifications = []
             with connect() as conn:
-                rows=conn.execute("""SELECT t.id,t.room_id,t.title,u.telegram_id assignee_chat,c.telegram_id creator_chat
+                rows = conn.execute("""SELECT t.id,t.room_id,t.title,u.telegram_id assignee_chat,c.telegram_id creator_chat
                     FROM tasks t LEFT JOIN users u ON u.id=t.assignee_id
                     LEFT JOIN users c ON c.id=t.created_by
                     WHERE t.deadline IS NOT NULL AND date(t.deadline)<date('now')
                     AND t.status IN ('available','in_progress','revision')""").fetchall()
                 for row in rows:
-                    cur=conn.execute("""UPDATE tasks SET status='not_completed',updated_at=CURRENT_TIMESTAMP
-                        WHERE id=? AND status IN ('available','in_progress','revision')""",(row["id"],))
-                    if cur.rowcount:
-                        if row["room_id"] is not None:
-                            release_task(conn, row["room_id"], row["id"], None, "released")
-                        conn.execute("INSERT INTO audit(actor_id,action,object_type,object_id,details) VALUES(NULL,?,?,?,?)",
-                            ("deadline_expired","task",row["id"],"Срок выполнения истёк"))
-                        await notify_telegram(row["creator_chat"],f"⌛ Срок задачи «{row['title']}» истёк. Статус: не выполнена.")
-                        if row["assignee_chat"]:
-                            await notify_telegram(row["assignee_chat"],f"⌛ Срок задачи «{row['title']}» истёк. Статус: не выполнена.")
-                        await notify_room(row["room_id"], f"⌛ Срок задачи «{row['title']}» истёк. Статус: не выполнена.")
+                    cur = conn.execute("""UPDATE tasks SET status='not_completed',updated_at=CURRENT_TIMESTAMP
+                        WHERE id=? AND status IN ('available','in_progress','revision')""", (row["id"],))
+                    if not cur.rowcount:
+                        continue
+                    if row["room_id"] is not None:
+                        release_task(conn, row["room_id"], row["id"], None, "released")
+                    conn.execute("INSERT INTO audit(actor_id,action,object_type,object_id,details) VALUES(NULL,?,?,?,?)",
+                        ("deadline_expired", "task", row["id"], "Срок выполнения истёк"))
+                    notifications.append(dict(row))
+
+            # Never keep a SQLite connection/transaction open while waiting on Telegram.
+            for row in notifications:
+                message = f"⌛ Срок задачи «{row['title']}» истёк. Статус: не выполнена."
+                await notify_telegram(row["creator_chat"], message)
+                if row["assignee_chat"]:
+                    await notify_telegram(row["assignee_chat"], message)
+                await notify_room(row["room_id"], message)
         except Exception:
             log.exception("TASK_DEADLINE_SWEEP_FAILED")
         await asyncio.sleep(60)
