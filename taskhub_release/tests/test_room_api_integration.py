@@ -841,9 +841,12 @@ class RoomApiIntegrationTests(unittest.TestCase):
         with db.connect() as conn:
             mine_plan = " ".join(
                 row["detail"] for row in conn.execute(
-                    """EXPLAIN QUERY PLAN SELECT * FROM tasks WHERE room_id=?
-                       AND (created_by=? OR assignee_id=?) ORDER BY id DESC""",
-                    (1, 2, 2),
+                    """EXPLAIN QUERY PLAN
+                       SELECT * FROM tasks WHERE room_id=? AND created_by=?
+                       UNION
+                       SELECT * FROM tasks WHERE room_id=? AND assignee_id=?
+                       ORDER BY id DESC""",
+                    (1, 2, 1, 2),
                 ).fetchall()
             )
             available_plan = " ".join(
