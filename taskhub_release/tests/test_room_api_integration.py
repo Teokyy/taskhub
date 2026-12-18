@@ -138,6 +138,12 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertEqual(stage.status_code, 200, stage.text)
         stage_id = stage.json()["id"]
 
+        project_list = self.client.get(f"/api/rooms/{room_id}/projects", headers=owner)
+        self.assertEqual(project_list.status_code, 200, project_list.text)
+        project_summary = next(row for row in project_list.json() if row["id"] == project_id)
+        self.assertEqual(project_summary["stages_budget_kop"], 6000)
+        self.assertEqual(project_summary["direct_available_kop"], 4000)
+
         task = self.client.post(
             f"/api/rooms/{room_id}/tasks", headers=owner,
             json={"title": "Do the work", "description": "Deliver it",
