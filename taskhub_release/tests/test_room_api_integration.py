@@ -171,6 +171,24 @@ class RoomApiIntegrationTests(unittest.TestCase):
         details = " ".join(row["detail"] for row in plan)
         self.assertIn("idx_tasks_room_moderation_queue", details)
 
+    def test_legacy_ledger_and_task_criteria_queries_use_indexes(self):
+        with db.connect() as conn:
+            ledger_plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT l.*,t.title FROM ledger l
+                   LEFT JOIN tasks t ON t.id=l.task_id
+                   WHERE l.user_id=? ORDER BY l.id DESC""",
+                (1,),
+            ).fetchall()
+            criteria_plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT * FROM task_criteria
+                   WHERE task_id=? ORDER BY position,id""",
+                (1,),
+            ).fetchall()
+        ledger_details = " ".join(row["detail"] for row in ledger_plan)
+        criteria_details = " ".join(row["detail"] for row in criteria_plan)
+        self.assertIn("idx_ledger_user_id", ledger_details)
+        self.assertIn("idx_task_criteria_task_position", criteria_details)
+
     def test_global_moderation_queue_uses_composite_index(self):
         with db.connect() as conn:
             plan = conn.execute(
