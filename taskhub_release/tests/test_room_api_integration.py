@@ -545,6 +545,48 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertEqual(len(finance["entries"]), 1)
         self.assertEqual(finance["entries"][0]["kind"], "market_earning")
 
+    def test_room_team_aggregates_task_activity_and_room_earnings(self):
+        owner = self.headers("owner-token")
+        room_id = self.client.post(
+            "/api/rooms", headers=owner, json={"name": "Team query test"}
+        ).json()["id"]
+        owner_id = self.accounts["owner-token"]["id"]
+        worker_id = self.accounts["worker-token"]["id"]
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO room_members(room_id,user_id,room_role,work_mode) VALUES(?,?,?,?)",
+                (room_id, worker_id, "member", "executor"),
+            )
+            # The first task has the same creator and assignee; it must count once.
+            conn.execute(
+                """INSERT INTO tasks(title,created_by,assignee_id,status,room_id)
+                   VALUES(?,?,?,?,?)""",
+                ("Owner active", owner_id, owner_id, "in_progress", room_id),
+            )
+            conn.execute(
+                """INSERT INTO tasks(title,created_by,assignee_id,status,room_id)
+                   VALUES(?,?,?,?,?)""",
+                ("Worker submitted", owner_id, worker_id, "submitted", room_id),
+            )
+            conn.execute(
+                "INSERT INTO ledger(user_id,room_id,amount_kop,kind) VALUES(?,?,?,?)",
+                (owner_id, room_id, 1200, "test_earning"),
+            )
+            conn.execute(
+                "INSERT INTO ledger(user_id,room_id,amount_kop,kind) VALUES(?,?,?,?)",
+                (worker_id, room_id, 500, "test_earning"),
+            )
+
+        response = self.client.get(f"/api/rooms/{room_id}/team", headers=owner)
+        self.assertEqual(response.status_code, 200, response.text)
+        members = {row["id"]: row for row in response.json()}
+        self.assertEqual(members[owner_id]["active_tasks"], 1)
+        self.assertEqual(members[owner_id]["submitted_tasks"], 1)
+        self.assertEqual(members[owner_id]["earned_kop"], 1200)
+        self.assertEqual(members[worker_id]["active_tasks"], 0)
+        self.assertEqual(members[worker_id]["submitted_tasks"], 1)
+        self.assertEqual(members[worker_id]["earned_kop"], 500)
+
     def test_room_task_auth_preserves_moderator_role_on_fresh_init_data(self):
         env = {
             "BOT_TOKEN": "test-bot-token",
