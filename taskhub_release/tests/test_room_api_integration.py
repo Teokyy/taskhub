@@ -811,6 +811,32 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertEqual(event["event_type"], "executor_refused")
 
 
+    def test_room_membership_queries_use_existing_indexes(self):
+        with db.connect() as conn:
+            membership_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT rm.*,r.name room_name,r.owner_id
+                       FROM room_members rm JOIN rooms r ON r.id=rm.room_id
+                       WHERE rm.room_id=? AND rm.user_id=? AND rm.left_at IS NULL
+                         AND r.archived_at IS NULL""",
+                    (1, 2),
+                ).fetchall()
+            )
+            user_rooms_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT r.id,r.name,r.owner_id,rm.room_role,
+                              rm.work_mode,rm.joined_at,r.payout_day,r.moderation_enabled
+                       FROM room_members rm JOIN rooms r ON r.id=rm.room_id
+                       WHERE rm.user_id=? AND rm.left_at IS NULL AND r.archived_at IS NULL
+                       ORDER BY CASE rm.room_role
+                           WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,r.id""",
+                    (2,),
+                ).fetchall()
+            )
+        self.assertIn("sqlite_autoindex_room_members_1", membership_plan)
+        self.assertIn("idx_room_members_user", user_rooms_plan)
+
+
 
 if __name__ == "__main__":
     unittest.main()
