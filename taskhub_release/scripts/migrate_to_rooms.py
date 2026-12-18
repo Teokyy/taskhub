@@ -239,6 +239,8 @@ def migrate(conn: sqlite3.Connection) -> dict:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_projects_room ON projects(room_id,id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_stages_room ON stages(room_id,project_id,id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_status ON tasks(room_id,status,id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_assignee_status ON tasks(room_id,assignee_id,status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_creator_status ON tasks(room_id,created_by,status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ledger_room_user ON ledger(room_id,user_id,id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_budget_events_room ON budget_events(room_id,id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_payouts_room_period ON payouts(room_id,period_start,period_end)")
