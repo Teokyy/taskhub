@@ -460,6 +460,7 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id,stage_id,tour_id);
             CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+            CREATE INDEX IF NOT EXISTS idx_tasks_deadline_status ON tasks(date(deadline),status) WHERE deadline IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_submissions_task ON submissions(task_id,id);
             CREATE TABLE IF NOT EXISTS courier_profiles(
                 user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
