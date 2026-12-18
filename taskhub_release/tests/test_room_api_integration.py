@@ -59,6 +59,21 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIsInstance(response.json(), list)
 
+    def test_room_api_rejects_unversioned_room_schema(self):
+        # Existing table names must not let an incomplete migration pass as ready.
+        with db.connect() as conn:
+            conn.execute("DROP TABLE schema_migrations")
+        response = self.client.get("/api/rooms", headers=self.headers("owner-token"))
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertIn("Схема комнат не подтверждена", response.text)
+
+    def test_room_api_rejects_outdated_room_schema_version(self):
+        with db.connect() as conn:
+            conn.execute("UPDATE schema_migrations SET version=4")
+        response = self.client.get("/api/rooms", headers=self.headers("owner-token"))
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertIn("ожидается 5", response.text)
+
     def test_room_project_stage_task_acceptance_and_ledger(self):
         owner = self.headers("owner-token")
         worker = self.headers("worker-token")
