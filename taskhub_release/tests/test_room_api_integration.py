@@ -119,6 +119,33 @@ class RoomApiIntegrationTests(unittest.TestCase):
         details = " ".join(row["detail"] for row in plan)
         self.assertIn("idx_tasks_room_moderation_queue", details)
 
+    def test_room_project_stage_and_ledger_queries_use_room_indexes(self):
+        with db.connect() as conn:
+            project_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT * FROM projects
+                       WHERE room_id=? ORDER BY id DESC""",
+                    (1,),
+                ).fetchall()
+            )
+            stage_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT * FROM stages
+                       WHERE project_id=? AND room_id=? ORDER BY position,id""",
+                    (1, 1),
+                ).fetchall()
+            )
+            ledger_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT * FROM ledger
+                       WHERE room_id=? AND user_id=? ORDER BY id DESC""",
+                    (1, 2),
+                ).fetchall()
+            )
+        self.assertIn("idx_projects_room", project_plan)
+        self.assertIn("idx_stages_room", stage_plan)
+        self.assertIn("idx_ledger_room_user", ledger_plan)
+
     def test_room_project_stage_task_acceptance_and_ledger(self):
         owner = self.headers("owner-token")
         worker = self.headers("worker-token")
