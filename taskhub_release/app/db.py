@@ -379,6 +379,13 @@ def init_db():
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_assignee_status ON tasks(room_id,assignee_id,status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_creator_status ON tasks(room_id,created_by,status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_moderation_queue ON tasks(room_id,status,moderation_status,created_at,id)")
+        room_invite_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_invites'"
+        ).fetchone()
+        if room_invite_table:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_room_invites_room_id_id ON room_invites(room_id,id DESC)"
+            )
 
         # Seed the two-level launch taxonomy idempotently.
         category_tree = {
