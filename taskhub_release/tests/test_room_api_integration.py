@@ -171,6 +171,16 @@ class RoomApiIntegrationTests(unittest.TestCase):
         details = " ".join(row["detail"] for row in plan)
         self.assertIn("idx_tasks_room_moderation_queue", details)
 
+    def test_task_attachment_listing_uses_composite_index(self):
+        with db.connect() as conn:
+            plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT id,mime_type,file_size
+                   FROM task_attachments WHERE task_id=? ORDER BY id""",
+                (1,),
+            ).fetchall()
+        details = " ".join(row["detail"] for row in plan)
+        self.assertIn("idx_task_attachments_task_id", details)
+
     def test_room_invite_listing_uses_composite_index(self):
         with db.connect() as conn:
             plan = conn.execute(
