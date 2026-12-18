@@ -171,6 +171,30 @@ class RoomApiIntegrationTests(unittest.TestCase):
         details = " ".join(row["detail"] for row in plan)
         self.assertIn("idx_tasks_room_moderation_queue", details)
 
+    def test_chat_history_and_unread_queries_use_composite_indexes(self):
+        with db.connect() as conn:
+            history_plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT m.*,u.first_name sender_name
+                   FROM messages m JOIN users u ON u.id=m.sender_id
+                   WHERE m.chat_id=? AND m.id>?
+                     AND (m.hidden_for_user_id IS NULL OR m.hidden_for_user_id<>?)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM message_hides h
+                         WHERE h.message_id=m.id AND h.user_id=?
+                     )
+                   ORDER BY m.id LIMIT 100""",
+                (1, 0, 1, 1),
+            ).fetchall()
+            unread_plan = conn.execute(
+                """EXPLAIN QUERY PLAN UPDATE messages SET read_at=CURRENT_TIMESTAMP
+                   WHERE chat_id=? AND sender_id<>? AND read_at IS NULL""",
+                (1, 1),
+            ).fetchall()
+        history_details = " ".join(row["detail"] for row in history_plan)
+        unread_details = " ".join(row["detail"] for row in unread_plan)
+        self.assertIn("idx_messages_chat_id", history_details)
+        self.assertIn("idx_messages_unread_chat_sender", unread_details)
+
     def test_task_attachment_listing_uses_composite_index(self):
         with db.connect() as conn:
             plan = conn.execute(
