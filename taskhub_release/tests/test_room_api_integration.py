@@ -171,6 +171,16 @@ class RoomApiIntegrationTests(unittest.TestCase):
         details = " ".join(row["detail"] for row in plan)
         self.assertIn("idx_tasks_room_moderation_queue", details)
 
+    def test_global_moderation_queue_uses_composite_index(self):
+        with db.connect() as conn:
+            plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT t.*,u.first_name creator_name,u.username creator_username
+                   FROM tasks t LEFT JOIN users u ON u.id=t.created_by
+                   WHERE t.moderation_status='pending' ORDER BY t.created_at""",
+            ).fetchall()
+        details = " ".join(row["detail"] for row in plan)
+        self.assertIn("idx_tasks_moderation_queue", details)
+
     def test_chat_history_and_unread_queries_use_composite_indexes(self):
         with db.connect() as conn:
             history_plan = conn.execute(
