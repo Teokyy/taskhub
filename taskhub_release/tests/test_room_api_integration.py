@@ -854,8 +854,8 @@ class RoomApiIntegrationTests(unittest.TestCase):
                     (1,),
                 ).fetchall()
             )
-        self.assertIn("idx_tasks_room_creator_status", mine_plan)
-        self.assertIn("idx_tasks_room_assignee_status", mine_plan)
+        self.assertIn("idx_tasks_room_creator_id", mine_plan)
+        self.assertIn("idx_tasks_room_assignee_id", mine_plan)
         self.assertIn("idx_market_tasks_feed", available_plan)
 
 
