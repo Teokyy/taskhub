@@ -74,6 +74,18 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503, response.text)
         self.assertIn("ожидается 5", response.text)
 
+    def test_deadline_sweep_query_uses_expression_index(self):
+        with db.connect() as conn:
+            plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT t.id,t.room_id,t.title,u.telegram_id assignee_chat,c.telegram_id creator_chat
+                   FROM tasks t LEFT JOIN users u ON u.id=t.assignee_id
+                   LEFT JOIN users c ON c.id=t.created_by
+                   WHERE t.deadline IS NOT NULL AND date(t.deadline)<date('now')
+                   AND t.status IN ('available','in_progress','revision')"""
+            ).fetchall()
+        details = " ".join(row["detail"] for row in plan)
+        self.assertIn("idx_tasks_deadline_status", details)
+
     def test_work_mode_task_lookups_use_composite_indexes(self):
         with db.connect() as conn:
             assignee_plan = " ".join(
