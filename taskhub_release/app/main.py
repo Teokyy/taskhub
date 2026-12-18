@@ -617,16 +617,20 @@ def room_projects(room_id: int,
         except RoomError as error:
             room_error(error)
         rows = conn.execute(
-            """SELECT p.*,
-                      COALESCE((SELECT SUM(s.budget_kop) FROM stages s
-                                WHERE s.project_id=p.id AND s.room_id=p.room_id),0) stages_budget_kop,
+            """WITH stage_budgets AS (
+                   SELECT room_id,project_id,SUM(budget_kop) stages_budget_kop
+                   FROM stages WHERE room_id=? GROUP BY room_id,project_id
+               )
+               SELECT p.*,
+                      COALESCE(sb.stages_budget_kop,0) stages_budget_kop,
                       p.budget_reserved_kop direct_reserved_kop,
                       p.budget_spent_kop direct_spent_kop,
-                      MAX(0,p.budget_kop-COALESCE((SELECT SUM(s.budget_kop) FROM stages s
-                                WHERE s.project_id=p.id AND s.room_id=p.room_id),0)
-                                -p.budget_reserved_kop-p.budget_spent_kop) direct_available_kop
-               FROM projects p WHERE p.room_id=? ORDER BY p.id DESC""",
-            (room_id,),
+                      MAX(0,p.budget_kop-COALESCE(sb.stages_budget_kop,0)
+                          -p.budget_reserved_kop-p.budget_spent_kop) direct_available_kop
+               FROM projects p
+               LEFT JOIN stage_budgets sb ON sb.room_id=p.room_id AND sb.project_id=p.id
+               WHERE p.room_id=? ORDER BY p.id DESC""",
+            (room_id, room_id),
         ).fetchall()
         return [dict(row) for row in rows]
 
