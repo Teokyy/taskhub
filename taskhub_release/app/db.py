@@ -378,6 +378,7 @@ def init_db():
         if "room_id" in task_columns:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_assignee_status ON tasks(room_id,assignee_id,status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_creator_status ON tasks(room_id,created_by,status)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_moderation_queue ON tasks(room_id,status,moderation_status,created_at,id)")
 
         # Seed the two-level launch taxonomy idempotently.
         category_tree = {
