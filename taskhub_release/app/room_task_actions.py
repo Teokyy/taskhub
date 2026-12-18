@@ -84,11 +84,13 @@ def refuse_room_task(
 ):
     account = _account(x_telegram_init_data)
     with connect() as conn:
-        required = {"rooms", "room_members", "task_events"}
+        required = ("rooms", "room_members", "task_events")
+        placeholders = ",".join("?" for _ in required)
         found = {r["name"] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
+            f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})",
+            required,
         )}
-        if not required.issubset(found):
+        if len(found) != len(required):
             raise HTTPException(503, "Сначала выполните миграцию комнат")
         try:
             require_mode(conn, room_id, account["id"], "executor")
