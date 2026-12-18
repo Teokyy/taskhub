@@ -586,9 +586,11 @@ def room_tasks(room_id: int, status: str = "available",
             room_error(error)
         if status == "mine":
             rows = conn.execute(
-                """SELECT * FROM tasks WHERE room_id=? AND
-                   (created_by=? OR assignee_id=?) ORDER BY id DESC""",
-                (room_id, account["id"], account["id"]),
+                """SELECT * FROM tasks WHERE room_id=? AND created_by=?
+                   UNION
+                   SELECT * FROM tasks WHERE room_id=? AND assignee_id=?
+                   ORDER BY id DESC""",
+                (room_id, account["id"], room_id, account["id"]),
             ).fetchall()
         elif status == "available":
             rows = conn.execute(
