@@ -490,6 +490,8 @@ def init_db():
                 file_size INTEGER NOT NULL CHECK(file_size BETWEEN 1 AND 10485760),
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE INDEX IF NOT EXISTS idx_task_attachments_task_id
+                ON task_attachments(task_id,id);
             CREATE INDEX IF NOT EXISTS idx_tasks_irl_city ON tasks(task_mode,city,status);
             CREATE INDEX IF NOT EXISTS idx_courier_profiles_city ON courier_profiles(city);
             CREATE INDEX IF NOT EXISTS idx_disputes_status ON disputes(status);
