@@ -728,18 +728,34 @@ def room_team(room_id: int,
         except RoomError as error:
             room_error(error)
         rows = conn.execute(
-            """SELECT u.id,u.telegram_id,u.username,u.first_name,u.photo_url,
+            """WITH task_participants AS (
+                   SELECT room_id,assignee_id user_id,status FROM tasks
+                   WHERE room_id=? AND assignee_id IS NOT NULL
+                   UNION
+                   SELECT room_id,created_by user_id,status FROM tasks
+                   WHERE room_id=? AND created_by IS NOT NULL
+               ),
+               task_activity AS (
+                   SELECT room_id,user_id,
+                          SUM(CASE WHEN status='in_progress' THEN 1 ELSE 0 END) active_tasks,
+                          SUM(CASE WHEN status='submitted' THEN 1 ELSE 0 END) submitted_tasks
+                   FROM task_participants GROUP BY room_id,user_id
+               ),
+               room_earnings AS (
+                   SELECT room_id,user_id,SUM(amount_kop) earned_kop
+                   FROM ledger WHERE room_id=? GROUP BY room_id,user_id
+               )
+               SELECT u.id,u.telegram_id,u.username,u.first_name,u.photo_url,
                       rm.room_role,rm.work_mode,
-                      COUNT(CASE WHEN t.status='in_progress' THEN 1 END) active_tasks,
-                      COUNT(CASE WHEN t.status='submitted' THEN 1 END) submitted_tasks,
-                      COALESCE((SELECT SUM(l.amount_kop) FROM ledger l
-                                WHERE l.user_id=u.id AND l.room_id=rm.room_id),0) earned_kop
+                      COALESCE(ta.active_tasks,0) active_tasks,
+                      COALESCE(ta.submitted_tasks,0) submitted_tasks,
+                      COALESCE(re.earned_kop,0) earned_kop
                FROM room_members rm JOIN users u ON u.id=rm.user_id
-               LEFT JOIN tasks t ON t.room_id=rm.room_id AND
-                    (t.assignee_id=u.id OR t.created_by=u.id)
+               LEFT JOIN task_activity ta ON ta.room_id=rm.room_id AND ta.user_id=u.id
+               LEFT JOIN room_earnings re ON re.room_id=rm.room_id AND re.user_id=u.id
                WHERE rm.room_id=? AND rm.left_at IS NULL
-               GROUP BY u.id,rm.room_id ORDER BY u.first_name,u.id""",
-            (room_id,),
+               ORDER BY u.first_name,u.id""",
+            (room_id, room_id, room_id, room_id),
         ).fetchall()
         return [dict(row) for row in rows]
 
