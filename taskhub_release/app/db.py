@@ -373,6 +373,9 @@ def init_db():
         _add_column(conn, "tasks", "actual_payment_recorded_at TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_category_status_created ON tasks(category_id,status,created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_market_tasks_feed ON tasks(room_id,status,id DESC)")
+        # Fast lookups used when checking whether a member may switch work mode.
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_assignee_status ON tasks(room_id,assignee_id,status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_creator_status ON tasks(room_id,created_by,status)")
 
         # Seed the two-level launch taxonomy idempotently.
         category_tree = {
