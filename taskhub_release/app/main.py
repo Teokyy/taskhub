@@ -449,7 +449,22 @@ def ensure_rooms_schema(conn):
     found = {row["name"] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'"
     )}
+    from scripts.migrate_to_rooms import create_schema, SCHEMA_VERSION
+
     if required.issubset(found):
+        # Table presence alone is not proof that the room migration completed.
+        # Refuse to serve APIs against a partially-created or unversioned schema.
+        if "schema_migrations" not in found:
+            raise HTTPException(503, "Схема комнат не подтверждена. Нужна проверенная миграция.")
+        version = conn.execute(
+            "SELECT MAX(version) FROM schema_migrations"
+        ).fetchone()[0]
+        if version != SCHEMA_VERSION:
+            raise HTTPException(
+                503,
+                f"Версия схемы комнат {version!r}, ожидается {SCHEMA_VERSION}. "
+                "Нужна проверенная миграция.",
+            )
         return
 
     # A genuinely fresh installation can bootstrap the room schema in place.
@@ -459,7 +474,6 @@ def ensure_rooms_schema(conn):
     for table in legacy_tables:
         if conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]:
             raise HTTPException(503, "Обнаружены старые данные. Для них нужна отдельная проверенная миграция.")
-    from scripts.migrate_to_rooms import create_schema, SCHEMA_VERSION
     create_schema(conn)
     conn.execute(
         "INSERT OR IGNORE INTO schema_migrations(version,name) VALUES(?,?)",
