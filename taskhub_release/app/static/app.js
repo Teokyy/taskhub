@@ -16,7 +16,7 @@ function roomApiPath(path,opts={}){
  if(path==='/tasks')return prefix+'/tasks';
  if(path.startsWith('/tasks?'))return prefix+'/tasks'+path.slice(6);
  if(path==='/tasks'&&opts.method==='POST')return prefix+'/tasks';
- let m=path.match(/^\/tasks\/(\d+)\/(claim|submit|moderate|review|refuse)$/);
+ let m=path.match(/^\/tasks\/(\d+)\/(claim|submit|moderate|review|refuse|payout-confirmation)$/);
  if(m)return prefix+'/tasks/'+m[1]+'/'+m[2];
  if(path==='/moderation')return prefix+'/moderation';
  if(path==='/review')return prefix+'/review';
