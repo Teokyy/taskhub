@@ -599,7 +599,7 @@ def room_tasks(room_id: int, status: str = "available",
                    AND t.status IN ('available','in_progress')
                    AND t.moderation_status='approved'
                    AND (SELECT COUNT(*) FROM task_assignments a WHERE a.task_id=t.id
-                        AND a.status IN ('in_progress','submitted','revision')) < t.max_executors
+                        AND a.status<>'cancelled') < t.max_executors
                    AND t.budget_reserved_kop>0 ORDER BY t.id DESC""", (room_id,)
             ).fetchall()
         elif status == "all":
@@ -943,12 +943,12 @@ async def claim_room_task(room_id: int, task_id: int,
         ).fetchone()
         if existing:
             raise HTTPException(409, "Ты уже взял эту задачу")
-        active_count = conn.execute(
+        executor_count = conn.execute(
             """SELECT COUNT(*) n FROM task_assignments
-               WHERE task_id=? AND status IN ('in_progress','submitted','revision')""",
+               WHERE task_id=? AND status<>'cancelled'""",
             (task_id,),
         ).fetchone()["n"]
-        if int(active_count) >= int(task["max_executors"] or 1):
+        if int(executor_count) >= int(task["max_executors"] or 1):
             raise HTTPException(409, "Все места исполнителей уже заняты")
         if int(task["budget_reserved_kop"] or 0) <= 0:
             raise HTTPException(409, "Лимит бюджета задачи исчерпан")
