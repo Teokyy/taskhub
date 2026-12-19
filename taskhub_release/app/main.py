@@ -1129,8 +1129,8 @@ async def review_task_assignment(room_id: int, task_id: int, assignment_id: int,
             raise HTTPException(409, "Сдача не найдена или уже рассмотрена")
         if data.decision == "accept":
             if row["pricing_model"] == "unit":
-                if data.approved_quantity is None:
-                    raise HTTPException(422, "Подтверди количество принятых единиц")
+                if data.approved_quantity is None or data.approved_quantity <= 0:
+                    raise HTTPException(422, "Подтверди положительное количество принятых единиц")
                 if data.approved_quantity > int(row["requested_quantity"]):
                     raise HTTPException(422, "Нельзя подтвердить больше единиц, чем сдал исполнитель")
                 base_amount = int(row["unit_rate_kop"] or 0) * data.approved_quantity
