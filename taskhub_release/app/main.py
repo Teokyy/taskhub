@@ -965,7 +965,8 @@ async def claim_room_task(room_id: int, task_id: int,
         base_minimum = int(task["unit_rate_kop"] or 0) if task["pricing_model"] == "unit" else int(task["reward_kop"] or 0)
         minimum_payout = int(round(base_minimum * max(QUALITY_FACTORS.values())))
         minimum_commitment = minimum_payout * (int(active_count) + 1)
-        if int(task["budget_reserved_kop"] or 0) < minimum_commitment:
+        if (task["task_budget_cap_kop"] is not None
+                and int(task["budget_reserved_kop"] or 0) < minimum_commitment):
             raise HTTPException(409, "Остатка бюджета не хватит на минимальную выплату всем активным исполнителям")
         conn.execute(
             """INSERT INTO task_assignments(task_id,executor_id,agreed_reward_kop)
