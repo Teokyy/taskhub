@@ -27,7 +27,7 @@ class RoomApiIntegrationTests(unittest.TestCase):
             conn.executemany(
                 "INSERT INTO users(telegram_id,username,first_name,role) VALUES(?,?,?,?)",
                 [(101, "owner", "Owner", "admin"), (202, "worker", "Worker", "helper"),
-                 (303, "reviewer", "Reviewer", "helper"), (404, "third", "Third", "helper")],
+                 (303, "reviewer", "Reviewer", "helper"), (406, "third", "Third", "helper")],
             )
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
@@ -38,7 +38,7 @@ class RoomApiIntegrationTests(unittest.TestCase):
                 "owner-token": dict(conn.execute("SELECT * FROM users WHERE telegram_id=101").fetchone()),
                 "worker-token": dict(conn.execute("SELECT * FROM users WHERE telegram_id=202").fetchone()),
                 "reviewer-token": dict(conn.execute("SELECT * FROM users WHERE telegram_id=303").fetchone()),
-                "third-token": dict(conn.execute("SELECT * FROM users WHERE telegram_id=404").fetchone()),
+                "third-token": dict(conn.execute("SELECT * FROM users WHERE telegram_id=406").fetchone()),
             }
         self.user_patch = patch.object(main, "user", side_effect=lambda token: self.accounts[token])
         self.user_patch.start()
