@@ -827,6 +827,7 @@ def room_review_queue(room_id: int,
                    SELECT MAX(id) FROM submissions WHERE task_id=t.id
                )
                WHERE t.room_id=? AND t.created_by=? AND t.status='submitted'
+                 AND t.max_executors=1
                ORDER BY t.id""",
             (room_id, account["id"]),
         ).fetchall()
