@@ -217,6 +217,37 @@ html[data-theme="light"] .nav{
   border-top-color:#dce3d7!important;
 }
 
+
+    /* Floating, touch-friendly bottom dock */
+    .nav{
+      left:50%;right:auto;bottom:calc(10px + env(safe-area-inset-bottom));
+      transform:translateX(-50%);width:min(560px,calc(100% - 24px));
+      padding:7px;background:rgba(25,29,25,.94);
+      border:1px solid rgba(177,196,163,.16);border-radius:24px;
+      box-shadow:0 12px 40px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.035);
+      backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);
+    }
+    .nav-inner{max-width:none;width:100%;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
+    .nav button{
+      min-height:58px;position:relative;display:flex;flex-direction:column;
+      justify-content:center;align-items:center;gap:4px;padding:7px 4px 6px;
+      border:1px solid transparent;border-radius:17px;background:transparent;
+      color:#858d84;font-size:10px;font-weight:650;letter-spacing:.1px;
+      transition:background .18s ease,border-color .18s ease,color .18s ease,transform .18s ease;
+      -webkit-tap-highlight-color:transparent;
+    }
+    .nav button .ico{width:22px;height:22px;display:grid;place-items:center;opacity:.82}
+    .nav button .ico svg{width:21px;height:21px;display:block;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+    .nav button.active{background:rgba(155,230,107,.12);border-color:rgba(155,230,107,.16);color:var(--lime)}
+    .nav button.active .ico{opacity:1}
+    .nav button.active:after{display:none}
+    .nav button:active{transform:scale(.96)}
+    @media(min-width:700px){.nav{bottom:18px}}
+    @media(max-width:370px){.nav{width:calc(100% - 18px);padding:6px}.nav button{min-height:54px;font-size:9px}}
+    :root[data-theme="light"] .nav{background:rgba(250,252,248,.94)!important;border:1px solid #dce5d6!important;box-shadow:0 12px 36px #26351d20!important}
+    :root[data-theme="light"] .nav button{color:#71806a!important}
+    :root[data-theme="light"] .nav button.active{background:#e8f6df!important;border-color:#cfe6c3!important;color:#477c2b!important}
+
   </style>
 </head>
 <body>
@@ -225,12 +256,12 @@ html[data-theme="light"] .nav{
     <main id="view"><div class="empty">Загружаем рабочее пространство…</div></main>
   </div>
   <nav class="nav" aria-label="Основная навигация"><div class="nav-inner">
-    <button data-tab="room"><span class="ico">▦</span>Комнаты</button>
-    <button data-tab="exchange"><span class="ico">▤</span>Биржа</button>
-    <button data-tab="profile"><span class="ico">◉</span>Профиль</button>
+    <button data-tab="room"><span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8"/></svg></span>Комнаты</button>
+    <button data-tab="exchange"><span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/><circle cx="18" cy="17" r="2.5"/></svg></span>Биржа</button>
+    <button data-tab="profile"><span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c.7-3.4 3.2-5.2 7-5.2s6.3 1.8 7 5.2"/></svg></span>Профиль</button>
   </div></nav>
   <div id="toast" class="toast" hidden></div>
-  <script src="/static/app.js?v=42"></script>
+  <script src="/static/app.js?v=43"></script>
   <script src="/static/budget.js?v=2"></script>
   <script>
     document.addEventListener('click', async event => {
