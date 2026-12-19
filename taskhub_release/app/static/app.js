@@ -16,10 +16,13 @@ function roomApiPath(path,opts={}){
  if(path==='/tasks')return prefix+'/tasks';
  if(path.startsWith('/tasks?'))return prefix+'/tasks'+path.slice(6);
  if(path==='/tasks'&&opts.method==='POST')return prefix+'/tasks';
- let m=path.match(/^\/tasks\/(\d+)\/(claim|submit|moderate|review|refuse)$/);
+ let m=path.match(/^\/tasks\/(\d+)\/(claim|submit|moderate|review|refuse|payout-confirmation)$/);
  if(m)return prefix+'/tasks/'+m[1]+'/'+m[2];
  if(path==='/moderation')return prefix+'/moderation';
  if(path==='/review')return prefix+'/review';
+ if(path==='/payout-disputes')return prefix+'/payout-disputes';
+ let payoutMatch=path.match(/^\/payout-disputes\/(\d+)\/resolve$/);
+ if(payoutMatch)return prefix+'/payout-disputes/'+payoutMatch[1]+'/resolve';
  if(path==='/team')return prefix+'/team';
  if(path==='/ledger')return prefix+'/ledger';
  if(path==='/budget')return prefix+'/budget';
@@ -30,7 +33,7 @@ function roomApiPath(path,opts={}){
 async function api(path,opts={}){
  let target=path;
  if(path!=='/me'&&path!=='/rooms'&&!path.startsWith('/rooms')){
-  const roomScoped=/^\/(tasks|ledger|budget|projects|team|moderation|review)(\/|\?|$)/.test(path)&&!path.startsWith('/moderation/disputes');
+  const roomScoped=/^\/(tasks|ledger|budget|projects|team|moderation|review|payout-disputes)(\/|\?|$)/.test(path)&&!path.startsWith('/moderation/disputes');
   if(roomScoped&&!activeRoom?.id)throw Error('Сначала выбери рабочую комнату. Загружаем её данные…');
   target=roomApiPath(path,opts);
  }
@@ -229,13 +232,30 @@ function taskCard(t,adminView=false){
  if(marketTask&&t.status==='done'&&(own||executor))action='<button class="btn secondary" data-review-task="'+t.id+'">Оставить отзыв</button>';
  if(!marketTask&&t.status==='available'&&workMode()==='executor'&&!own)action='<button class="btn" data-claim="'+t.id+'">Взять задачу</button>';
  if(['in_progress','revision'].includes(t.status)&&executor&&!marketTask)action='<button class="btn" data-submit="'+t.id+'" data-market="0">Сдать работу</button>';
+ if(!marketTask&&t.status==='accepted'&&executor&&t.payout_status==='pending')action='<button class="btn" data-payout-confirm="yes" data-id="'+t.id+'">Да, деньги получил</button><button class="btn danger" data-payout-confirm="no" data-id="'+t.id+'">Нет, не получил</button>';
  const statuses={open:'Открыта',available:'Открыта',in_progress:'В работе',submitted:'На проверке',revision:'Нужна доработка',accepted:'Принята',done:'Завершена',disputed:'Спор',rejected:'Отклонена',cancelled:'Отменена',not_completed:'Не выполнена'};
- return '<article class="panel task"><div class="task-top"><span class="pill">'+esc(t.category||'Другое')+'</span><span class="price">'+rub(t.reward_kop)+'</span></div><h3>'+esc(t.title)+'</h3><p>'+esc(t.description||'Без дополнительного описания')+'</p>'+(t.task_mode==='irl'?'<div class="muted" style="font-size:12px;margin:8px 0">📍 Лично / доставка · '+esc(t.city||'Город не указан')+' · '+Number(t.parcel_count||1)+' мест'+(t.parcel_weight_kg?' · '+esc(t.parcel_weight_kg)+' кг':'')+'</div>':'')+'<div class="task-bottom"><span class="status">'+(statuses[t.status]||esc(t.status))+'</span><span class="deadline">'+(t.deadline?'До '+esc(t.deadline):'Без срока')+'</span></div>'+(adminView&&t.assignee_name?'<div class="divider"></div><span class="muted">Исполнитель: '+esc(t.assignee_name)+'</span>':'')+(t.status==='done'&&t.actual_payment_kop!==null&&t.actual_payment_kop!==undefined?'<div class="muted" style="margin-top:8px">Фактически передано исполнителю: <b>'+rub(t.actual_payment_kop)+'</b></div>':'')+(action?'<div class="actions">'+action+'</div>':'')+'</article>'
+ const payoutLabels={pending:'Ожидает подтверждения',received:'Получено',disputed:'Спор по выплате'};
+ const detail='<div class="task-details" data-task-details style="display:none;border-top:1px solid var(--line);margin-top:12px;padding-top:12px"><p style="white-space:pre-wrap">'+esc(t.description||'Без дополнительного описания')+'</p><div class="muted">Создал: '+esc(t.creator_name||'Участник комнаты')+'</div><div class="muted">Исполнитель: '+esc(t.assignee_name||'Пока не назначен')+'</div><div class="muted">Вознаграждение: '+rub(t.reward_kop)+'</div>'+(t.payout_status?'<div class="muted">Выплата: '+esc(payoutLabels[t.payout_status]||t.payout_status)+'</div>':'')+(t.payout_comment?'<div class="muted">Комментарий к выплате: '+esc(t.payout_comment)+'</div>':'')+'<div class="muted">Создано: '+esc(t.created_at||'—')+'</div></div>';
+ return '<article class="panel task" '+(!marketTask?'data-room-task-card="'+t.id+'"':'')+'><div class="task-top"><span class="pill">'+esc(t.category||'Другое')+'</span><span class="price">'+rub(t.reward_kop)+'</span></div><h3>'+esc(t.title)+'</h3><p>'+esc(t.description||'Без дополнительного описания')+'</p>'+(t.task_mode==='irl'?'<div class="muted" style="font-size:12px;margin:8px 0">📍 Лично / доставка · '+esc(t.city||'Город не указан')+' · '+Number(t.parcel_count||1)+' мест'+(t.parcel_weight_kg?' · '+esc(t.parcel_weight_kg)+' кг':'')+'</div>':'')+'<div class="task-bottom"><span class="status">'+(statuses[t.status]||esc(t.status))+'</span><span class="deadline">'+(t.deadline?'До '+esc(t.deadline):'Без срока')+'</span></div>'+(adminView&&t.assignee_name?'<div class="divider"></div><span class="muted">Исполнитель: '+esc(t.assignee_name)+'</span>':'')+(t.status==='done'&&t.actual_payment_kop!==null&&t.actual_payment_kop!==undefined?'<div class="muted" style="margin-top:8px">Фактически передано исполнителю: <b>'+rub(t.actual_payment_kop)+'</b></div>':'')+(action?'<div class="actions">'+action+'</div>':'')+(!marketTask?'<div class="muted" style="font-size:11px;margin-top:10px">Нажми на карточку, чтобы увидеть подробности</div>'+detail:'')+'</article>'
 }
 function bindTaskActions(){
  view.querySelectorAll('[data-claim]').forEach(b=>b.onclick=()=>claim(b.dataset.claim));
  view.querySelectorAll('[data-market-claim]').forEach(b=>b.onclick=()=>claimMarketTask(b.dataset.marketClaim));
  view.querySelectorAll('[data-submit]').forEach(b=>b.onclick=()=>submitForm(b.dataset.submit,b.dataset.market==='1'));
+ view.querySelectorAll('[data-payout-confirm]').forEach(b=>b.onclick=async()=>{
+  const received=b.dataset.payoutConfirm==='yes';
+  let comment='';
+  if(!received){comment=prompt('Опиши, почему вознаграждение не получено. Это отправит вопрос на модерацию.','')||'';if(!comment.trim())return}
+  b.disabled=true;
+  try{await api('/tasks/'+b.dataset.id+'/payout-confirmation',{method:'POST',body:JSON.stringify({received,comment})});toast(received?'Получение выплаты подтверждено':'Спор по выплате отправлен на модерацию');await showRoomTasks()}
+  catch(e){toast(e.message);b.disabled=false}
+ });
+ view.querySelectorAll('[data-room-task-card]').forEach(card=>card.addEventListener('click',event=>{
+  if(event.target.closest('button,a,input,select,textarea'))return;
+  const details=card.querySelector('[data-task-details]');if(!details)return;
+  const open=details.style.display!=='none';details.style.display=open?'none':'block';
+  card.classList.toggle('task-expanded',!open);
+ }));
  view.querySelectorAll('[data-market-review]').forEach(b=>b.onclick=()=>reviewMarketTask(b.dataset.id,b.dataset.marketReview));
  view.querySelectorAll('[data-edit-market]').forEach(b=>b.onclick=()=>{const task=(me.tasks||[]).find(t=>String(t.id)===b.dataset.editMarket)||(window.marketTaskCache||[]).find(t=>String(t.id)===b.dataset.editMarket);if(task)createForm('market',task);else api('/market/tasks?status=mine').then(rows=>{const t=rows.find(x=>String(x.id)===b.dataset.editMarket);if(t)createForm('market',t);else toast('Задание не найдено')}).catch(e=>toast(e.message))});
  view.querySelectorAll('[data-delete-market]').forEach(b=>b.onclick=()=>deleteMarketTask(b.dataset.deleteMarket));
@@ -327,7 +347,7 @@ async function render(){
 async function showRoomTasks(){
  if(!activeRoom?.id)return toast('Комната не выбрана');
  try{
-  const rows=await api('/rooms/'+activeRoom.id+'/tasks');
+  const rows=await api('/rooms/'+activeRoom.id+'/tasks?status=all');
   view.innerHTML='<div class="section-head"><button class="btn ghost" id="room-tasks-back">← Комната</button><h2>Задачи команды</h2><span>'+rows.length+'</span></div><p class="muted">Эти задания видны только участникам комнаты.</p>'+(rows.length?rows.map(t=>taskCard(t)).join(''):empty('Пока нет задач','Создай первую задачу для команды.'))+(workMode()==='customer'?'<button class="btn block" id="room-new-task">Создать задачу комнаты</button>':'');
   document.querySelector('#room-tasks-back').onclick=()=>setTab('room');
   document.querySelector('#room-new-task')?.addEventListener('click',()=>createForm('room'));
@@ -348,13 +368,13 @@ async function disconnectTelegram(){if(!confirm('Отключить Telegram-г�
 
 async function showAdminHub(){
  if(!activeRoom?.id)return toast('Сначала выбери рабочую комнату');
- const sections=[['Модерация','Проверка новых задач','open-moderation'],['Проверка работ','Приёмка и доработка','open-review'],['Все задачи','Общий список комнаты','open-all'],['Команда','Участники и роли','open-team'],['Приглашения','Создать код и позвать участников','open-invites'],['Финансы','Бюджет комнаты','open-budget']];
+ const sections=[['Модерация','Проверка новых задач','open-moderation'],['Проверка работ','Приёмка и доработка','open-review'],['Все задачи','Общий список комнаты','open-all'],['Команда','Участники и роли','open-team'],['Приглашения','Создать код и позвать участников','open-invites'],['Финансы','Бюджет комнаты','open-budget'],['Споры по выплатам','Неполученные вознаграждения','open-payout-disputes']];
  view.innerHTML='<div class="section-head"><button class="btn ghost" id="admin-back">← Профиль</button><h2>Управление</h2></div>'+sections.map((s,i)=>'<button class="panel admin-link" data-admin="'+s[2]+'" style="display:flex;width:100%;align-items:center;text-align:left;justify-content:space-between;color:var(--text)"><span><b>'+s[0]+'</b><small class="muted" style="display:block;margin-top:4px">'+s[1]+'</small></span><span class="muted">›</span></button>').join('')+'<section class="panel" style="margin-top:12px"><h3>Telegram-группа</h3><p class="muted" id="telegram-status">Проверяем подключение…</p><div class="actions"><button class="btn secondary" id="telegram-connect">Подключить группу</button><button class="btn danger" id="telegram-disconnect" hidden>Отключить</button></div><div id="telegram-code-result"></div></section>';
  loadTelegramStatus();
  document.querySelector('#telegram-connect').onclick=createTelegramCode;
  document.querySelector('#telegram-disconnect').onclick=disconnectTelegram;
  document.querySelector('#admin-back').onclick=()=>setTab('profile');
- view.querySelectorAll('[data-admin]').forEach(b=>b.onclick=()=>{const actions={'open-moderation':showModeration,'open-review':showReview,'open-all':showAllTasks,'open-team':showTeam,'open-invites':showRoomInvites,'open-budget':showBudgetSettings};actions[b.dataset.admin]?.()});
+ view.querySelectorAll('[data-admin]').forEach(b=>b.onclick=()=>{const actions={'open-moderation':showModeration,'open-review':showReview,'open-all':showAllTasks,'open-team':showTeam,'open-invites':showRoomInvites,'open-budget':showBudgetSettings,'open-payout-disputes':showPayoutDisputes};actions[b.dataset.admin]?.()});
 }
 async function claim(id){try{await api('/tasks/'+id+'/claim',{method:'POST'});await refreshMe();toast('Задача закреплена за тобой');setTab('profile')}catch(e){toast(e.message)}}
 async function claimMarketTask(id){try{await api('/market/tasks/'+id+'/claim',{method:'POST'});await refreshMe();toast('Задание закреплено за тобой');setTab('profile')}catch(e){toast(e.message)}}
@@ -438,7 +458,7 @@ async function showModeration(){
   view.querySelectorAll('[data-moderate]').forEach(b=>b.onclick=async()=>{let comment='';if(b.dataset.moderate==='reject'){comment=prompt('Причина отклонения')||'';if(!comment.trim())return toast('Укажи причину');}try{await api('/tasks/'+b.dataset.id+'/moderate',{method:'POST',body:JSON.stringify({decision:b.dataset.moderate,comment})});toast(b.dataset.moderate==='approve'?'Задача опубликована':'Задача отклонена');showModeration()}catch(e){toast(e.message)}});
  }catch(e){toast(e.message)}
 }
-async function showAllTasks(){try{const rows=await api('/tasks?status=all');view.innerHTML='<div class="section-head"><button class="btn ghost" id="admin-section-back">← Управление</button><h2>Все задачи</h2><span>'+rows.length+' ВСЕГО</span></div>'+(rows.length?rows.map(t=>'<article class="panel task"><div class="task-top"><span class="pill">'+esc(t.status)+'</span><span class="price">'+rub(t.reward_kop)+'</span></div><h3>'+esc(t.title)+'</h3><p>'+esc(t.description||'')+'</p><div class="muted">Исполнитель: '+esc(t.assignee_name||'Не назначен')+'</div><div class="muted">Создал: '+esc(t.created_by||'—')+'</div></article>').join(''):empty('Задач пока нет','Создай первую задачу для команды.'));document.querySelector('#admin-section-back').onclick=showAdminHub}catch(e){toast(e.message)}}
+async function showAllTasks(){try{const rows=await api('/tasks?status=all');view.innerHTML='<div class="section-head"><button class="btn ghost" id="admin-section-back">← Управление</button><h2>Все задачи</h2><span>'+rows.length+' ВСЕГО</span></div>'+(rows.length?rows.map(t=>taskCard(t,true)).join(''):empty('Задач пока нет','Создай первую задачу для команды.'));document.querySelector('#admin-section-back').onclick=showAdminHub;bindTaskActions()}catch(e){toast(e.message)}}
 async function showTeam(){
  try{
   const rows=await api('/team');
@@ -468,6 +488,20 @@ async function joinRoomByCode(){
   await refreshMe();
   toast('Ты вступил в комнату «'+result.room_name+'»');
   if(activeRoom&&!activeRoom.work_mode)showModeSetup();else setTab('room');
+ }catch(e){toast(e.message)}
+}
+async function showPayoutDisputes(){
+ try{
+  const rows=await api('/payout-disputes');
+  view.innerHTML='<div class="section-head"><button class="btn ghost" id="admin-section-back">← Управление</button><h2>Споры по выплатам</h2><span>'+rows.length+'</span></div>'+
+   (rows.length?rows.map(p=>'<article class="panel"><div class="task-top"><b>'+esc(p.title)+'</b><span class="pill">Не получено</span></div><div class="muted">Исполнитель: '+esc(p.executor_name||p.executor_username||'Участник')+'</div><div class="muted">Сумма начисления: '+rub(p.reward_kop)+'</div><p style="white-space:pre-wrap">'+esc(p.executor_comment||'Без комментария')+'</p><div class="actions"><button class="btn" data-payout-resolve="confirm_paid" data-id="'+p.task_id+'">Подтвердить выплату</button><button class="btn secondary" data-payout-resolve="return_to_pending" data-id="'+p.task_id+'">Вернуть в ожидание выплаты</button></div></article>').join(''):empty('Споров нет','Все выплаты подтверждены или ожидают ответа.')) ;
+  document.querySelector('#admin-section-back').onclick=showAdminHub;
+  view.querySelectorAll('[data-payout-resolve]').forEach(b=>b.onclick=async()=>{
+   let comment='';if(b.dataset.payoutResolve==='return_to_pending'){comment=prompt('Что нужно сделать для выплаты?')||'';if(!comment.trim())return}
+   b.disabled=true;
+   try{await api('/payout-disputes/'+b.dataset.id+'/resolve',{method:'POST',body:JSON.stringify({decision:b.dataset.payoutResolve,comment})});toast('Решение по выплате сохранено');showPayoutDisputes()}
+   catch(e){toast(e.message);b.disabled=false}
+  });
  }catch(e){toast(e.message)}
 }
 async function showReview(){

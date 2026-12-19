@@ -426,6 +426,16 @@ class ModerationIn(BaseModel):
     decision: str = Field(pattern="^(approve|reject)$")
     comment: str = Field(default="",max_length=2000)
 
+
+class PayoutConfirmationIn(BaseModel):
+    received: bool
+    comment: str = Field(default="", max_length=2000)
+
+
+class PayoutDisputeResolveIn(BaseModel):
+    decision: str = Field(pattern="^(confirm_paid|return_to_pending)$")
+    comment: str = Field(default="", max_length=2000)
+
 def ensure_rooms_schema(conn):
     required = {"rooms", "room_members", "room_payout_settings", "room_invites"}
     # Only inspect the small set of schema objects needed for the readiness
@@ -568,14 +578,12 @@ def room_tasks(room_id: int, status: str = "available",
                    AND moderation_status='approved' ORDER BY id DESC""", (room_id,)
             ).fetchall()
         elif status == "all":
-            try:
-                require_room_admin(conn, room_id, account["id"])
-            except RoomError as error:
-                room_error(error)
             rows = conn.execute(
-                """SELECT t.*,u.first_name assignee_name,cu.first_name creator_name
+                """SELECT t.*,u.first_name assignee_name,cu.first_name creator_name,
+                          p.status payout_status,p.executor_comment payout_comment
                    FROM tasks t LEFT JOIN users u ON u.id=t.assignee_id
                    LEFT JOIN users cu ON cu.id=t.created_by
+                   LEFT JOIN room_task_payouts p ON p.task_id=t.id
                    WHERE t.room_id=? ORDER BY t.id DESC""", (room_id,)
             ).fetchall()
         else:
@@ -1046,6 +1054,14 @@ async def review_room_task(room_id: int, task_id: int, data: ReviewIn,
                  f"Принято · качество: {data.quality} · {data.comment.strip()}"),
             )
             conn.execute(
+                """INSERT INTO room_task_payouts(task_id,room_id,executor_id,status)
+                   VALUES(?,?,?,'pending')
+                   ON CONFLICT(task_id) DO UPDATE SET executor_id=excluded.executor_id,
+                       status='pending',executor_comment='',moderator_id=NULL,
+                       moderator_comment='',updated_at=CURRENT_TIMESTAMP""",
+                (task_id, room_id, task["assignee_id"]),
+            )
+            conn.execute(
                 "UPDATE tasks SET budget_reserved_kop=0 WHERE id=? AND room_id=?",
                 (task_id, room_id),
             )
@@ -1065,6 +1081,114 @@ async def review_room_task(room_id: int, task_id: int, data: ReviewIn,
         await notify_telegram(assignee["telegram_id"], message)
     return {"ok": True, "status": new_status}
 
+
+
+
+@app.post("/api/rooms/{room_id}/tasks/{task_id}/payout-confirmation")
+async def confirm_room_task_payout(room_id: int, task_id: int, data: PayoutConfirmationIn,
+                                   x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    if not data.received and not data.comment.strip():
+        raise HTTPException(400, "Опиши, почему выплата не получена")
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_mode(conn, room_id, account["id"], "executor")
+        except RoomError as error:
+            room_error(error)
+        payout = conn.execute(
+            """SELECT p.*,t.title FROM room_task_payouts p
+               JOIN tasks t ON t.id=p.task_id
+               WHERE p.task_id=? AND p.room_id=? AND p.executor_id=?""",
+            (task_id, room_id, account["id"]),
+        ).fetchone()
+        if not payout:
+            raise HTTPException(404, "Подтверждение выплаты не найдено")
+        if payout["status"] != "pending":
+            raise HTTPException(409, "Статус выплаты уже изменён")
+        status = "received" if data.received else "disputed"
+        conn.execute(
+            """UPDATE room_task_payouts SET status=?,executor_comment=?,
+               updated_at=CURRENT_TIMESTAMP WHERE task_id=? AND status='pending'""",
+            (status, data.comment.strip(), task_id),
+        )
+        conn.execute(
+            """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status,details)
+               VALUES(?,?,?, ?, ?, ?)""",
+            (task_id, account["id"], "payout_received" if data.received else "payout_disputed",
+             "accepted", "accepted", data.comment.strip()),
+        )
+        title = payout["title"]
+        creator = conn.execute(
+            """SELECT u.telegram_id FROM tasks t JOIN users u ON u.id=t.created_by
+               WHERE t.id=? AND t.room_id=?""", (task_id, room_id)
+        ).fetchone()
+    await notify_room(room_id, ("✅ Исполнитель подтвердил получение выплаты" if data.received else "⚠️ Исполнитель сообщил, что не получил выплату") + f" по задаче «{title}».")
+    if creator and not data.received:
+        await notify_telegram(creator["telegram_id"], f"⚠️ По задаче «{title}» открыт спор: исполнитель не получил выплату.")
+    return {"ok": True, "status": status}
+
+
+@app.get("/api/rooms/{room_id}/payout-disputes")
+def room_payout_disputes(room_id: int,
+                         x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+        except RoomError as error:
+            room_error(error)
+        rows = conn.execute(
+            """SELECT p.*,t.title,t.reward_kop,u.first_name executor_name,
+                      u.username executor_username,c.first_name creator_name
+               FROM room_task_payouts p
+               JOIN tasks t ON t.id=p.task_id
+               JOIN users u ON u.id=p.executor_id
+               JOIN users c ON c.id=t.created_by
+               WHERE p.room_id=? AND p.status='disputed'
+               ORDER BY p.updated_at,p.task_id""", (room_id,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+@app.post("/api/rooms/{room_id}/payout-disputes/{task_id}/resolve")
+async def resolve_room_payout_dispute(room_id: int, task_id: int, data: PayoutDisputeResolveIn,
+                                      x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    if data.decision == "return_to_pending" and not data.comment.strip():
+        raise HTTPException(400, "Укажи, что нужно сделать для выплаты")
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+        except RoomError as error:
+            room_error(error)
+        payout = conn.execute(
+            """SELECT p.*,t.title,u.telegram_id FROM room_task_payouts p
+               JOIN tasks t ON t.id=p.task_id JOIN users u ON u.id=p.executor_id
+               WHERE p.task_id=? AND p.room_id=? AND p.status='disputed'""",
+            (task_id, room_id),
+        ).fetchone()
+        if not payout:
+            raise HTTPException(404, "Спор по выплате не найден")
+        status = "received" if data.decision == "confirm_paid" else "pending"
+        conn.execute(
+            """UPDATE room_task_payouts SET status=?,moderator_id=?,moderator_comment=?,
+               updated_at=CURRENT_TIMESTAMP WHERE task_id=? AND status='disputed'""",
+            (status, account["id"], data.comment.strip(), task_id),
+        )
+        conn.execute(
+            """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status,details)
+               VALUES(?,?, 'payout_dispute_resolved','disputed',?,?)""",
+            (task_id, account["id"], status, data.comment.strip()),
+        )
+        title = payout["title"]
+        executor_chat = payout["telegram_id"]
+    await notify_telegram(executor_chat, f"Решение модерации по выплате за «{title}»: " +
+                          ("выплата подтверждена." if status == "received" else "выплата возвращена в ожидание."))
+    await notify_room(room_id, f"Модерация выплаты по задаче «{title}» завершена.")
+    return {"ok": True, "status": status}
 
 @app.get("/api/rooms")
 def get_rooms(x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):

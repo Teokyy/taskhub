@@ -378,6 +378,77 @@ class RoomApiIntegrationTests(unittest.TestCase):
                          [("reserved", 5000), ("spent", 5500)])
 
 
+    def test_room_task_payout_requires_executor_confirmation_and_moderates_dispute(self):
+        owner = self.headers("owner-token")
+        worker = self.headers("worker-token")
+        room_id = self.client.get("/api/rooms", headers=owner).json()[0]["id"]
+        self.assertEqual(self.client.put(
+            f"/api/rooms/{room_id}/mode", headers=owner, json={"mode": "customer"}
+        ).status_code, 200)
+        self.assertEqual(self.client.put(
+            f"/api/rooms/{room_id}/mode", headers=worker, json={"mode": "executor"}
+        ).status_code, 200)
+        task = self.client.post(
+            f"/api/rooms/{room_id}/tasks", headers=owner,
+            json={"title": "Payout confirmation", "reward_rub": 25, "pricing_model": "fixed"},
+        )
+        self.assertEqual(task.status_code, 200, task.text)
+        task_id = task.json()["id"]
+        self.assertEqual(self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/moderate", headers=owner,
+            json={"decision": "approve", "comment": ""},
+        ).status_code, 200)
+        self.assertEqual(self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/claim", headers=worker
+        ).status_code, 200)
+        self.assertEqual(self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/submit", headers=worker,
+            json={"body": "Completed"},
+        ).status_code, 200)
+        accepted = self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/review", headers=owner,
+            json={"decision": "accept", "quality": "good", "comment": ""},
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+
+        missing_reason = self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/payout-confirmation", headers=worker,
+            json={"received": False, "comment": ""},
+        )
+        self.assertEqual(missing_reason.status_code, 400)
+        disputed = self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/payout-confirmation", headers=worker,
+            json={"received": False, "comment": "Перевод пока не пришёл"},
+        )
+        self.assertEqual(disputed.status_code, 200, disputed.text)
+        self.assertEqual(disputed.json()["status"], "disputed")
+        duplicate = self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/payout-confirmation", headers=worker,
+            json={"received": True, "comment": ""},
+        )
+        self.assertEqual(duplicate.status_code, 409)
+
+        disputes = self.client.get(f"/api/rooms/{room_id}/payout-disputes", headers=owner)
+        self.assertEqual(disputes.status_code, 200, disputes.text)
+        self.assertEqual([row["task_id"] for row in disputes.json()], [task_id])
+        resolved = self.client.post(
+            f"/api/rooms/{room_id}/payout-disputes/{task_id}/resolve", headers=owner,
+            json={"decision": "return_to_pending", "comment": "Провести перевод и сообщить исполнителю"},
+        )
+        self.assertEqual(resolved.status_code, 200, resolved.text)
+        confirmed = self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/payout-confirmation", headers=worker,
+            json={"received": True, "comment": ""},
+        )
+        self.assertEqual(confirmed.status_code, 200, confirmed.text)
+        self.assertEqual(confirmed.json()["status"], "received")
+        with db.connect() as conn:
+            payout = conn.execute(
+                "SELECT status,executor_comment FROM room_task_payouts WHERE task_id=?", (task_id,)
+            ).fetchone()
+        self.assertEqual(payout["status"], "received")
+        self.assertEqual(payout["executor_comment"], "")
+
     def test_invite_join_limit_and_duplicate_membership(self):
         owner = self.headers("owner-token")
         worker = self.headers("reviewer-token")

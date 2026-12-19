@@ -504,5 +504,19 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_tasks_irl_city ON tasks(task_mode,city,status);
             CREATE INDEX IF NOT EXISTS idx_courier_profiles_city ON courier_profiles(city);
             CREATE INDEX IF NOT EXISTS idx_disputes_status ON disputes(status);
+            CREATE TABLE IF NOT EXISTS room_task_payouts(
+                task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                executor_id INTEGER NOT NULL REFERENCES users(id),
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending','received','disputed')),
+                executor_comment TEXT NOT NULL DEFAULT '',
+                moderator_id INTEGER REFERENCES users(id),
+                moderator_comment TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_room_task_payouts_queue
+                ON room_task_payouts(room_id,status,updated_at);
             """
         )
