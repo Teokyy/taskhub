@@ -1271,6 +1271,12 @@ async def review_room_task(room_id: int, task_id: int, data: ReviewIn,
         )
         if cur.rowcount != 1:
             raise HTTPException(409, "Работа уже рассмотрена")
+        conn.execute(
+            """UPDATE task_assignments SET status=?,quality_factor=?,review_comment=?,
+               reviewed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+               WHERE task_id=? AND status='submitted'""",
+            (new_status, QUALITY_FACTORS[data.quality], data.comment.strip(), task_id),
+        )
         if data.decision == "accept":
             amount = int(round(task["reward_kop"] * QUALITY_FACTORS[data.quality]))
             try:
