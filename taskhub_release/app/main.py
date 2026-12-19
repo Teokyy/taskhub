@@ -23,7 +23,7 @@ from .auth import create_taskhub_session, verify_taskhub_session, verify_telegra
 from .db import connect, init_db
 from .rooms import (RoomError, create_room as create_room_record, list_rooms, set_work_mode as set_room_work_mode, require_admin as require_room_admin, require_member as require_room_member, require_mode as require_room_mode)
 from .room_task_actions import router as room_task_actions_router
-from .room_budgets import get_budget, set_budget_limit, reserve_task, release_task
+from .room_budgets import get_budget, set_budget_limit, reserve_task, release_task, spend_task_amount
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -302,6 +302,10 @@ class TaskIn(BaseModel):
     reward_rub: int | None = Field(default=None, ge=0, le=1000000)
     pricing_model: str = Field(default="fixed")
     norm_minutes: int = Field(default=0, ge=0, le=100000)
+    max_executors: int = Field(default=1, ge=1, le=100)
+    task_budget_cap_rub: int | None = Field(default=None, ge=0, le=100000000)
+    unit_label: str = Field(default="", max_length=80)
+    unit_rate_rub: int | None = Field(default=None, ge=0, le=1000000)
     difficulty: float = Field(default=1.0)
     urgency: float = Field(default=1.0)
     project_id: int | None = None
@@ -314,8 +318,17 @@ class TaskIn(BaseModel):
     def validate_pricing(self):
         if self.task_mode == "irl" and not self.city.strip():
             raise ValueError("Для задания IRL укажи город")
-        if self.pricing_model not in {"fixed", "normative"}:
-            raise ValueError("Модель оплаты: fixed или normative")
+        if self.pricing_model not in {"fixed", "normative", "unit"}:
+            raise ValueError("Модель оплаты: fixed, normative или unit")
+        if self.max_executors > 1 and self.task_budget_cap_rub is None:
+            raise ValueError("Для нескольких исполнителей задай лимит бюджета задачи")
+        if self.pricing_model == "unit":
+            if self.unit_rate_rub is None or self.unit_rate_rub <= 0:
+                raise ValueError("Для сдельной оплаты укажи ставку за единицу")
+            if not self.unit_label.strip():
+                raise ValueError("Укажи, за какую единицу начисляется оплата")
+            if self.task_budget_cap_rub is None:
+                raise ValueError("Для сдельной оплаты обязательно задай лимит бюджета задачи")
         if self.difficulty not in DIFFICULTY_FACTORS:
             raise ValueError("Недопустимый коэффициент сложности")
         if self.urgency not in URGENCY_FACTORS:
@@ -848,17 +861,19 @@ async def create_room_task(room_id: int, data: TaskIn,
                 raise HTTPException(404, "Проект не найден в этой комнате")
         status = "pending" if room["moderation_enabled"] else "available"
         moderation = "pending" if room["moderation_enabled"] else "approved"
-        reserve = 0
+        reserve = int(data.task_budget_cap_rub) * 100 if data.task_budget_cap_rub is not None else reward
         cur = conn.execute(
             """INSERT INTO tasks(title,description,category,reward_kop,status,created_by,
                deadline,pricing_model,norm_minutes,difficulty,urgency,fixed_reward_kop,
                budget_reserved_kop,moderation_status,criteria_frozen,room_id,project_id,stage_id,
-               task_mode,city)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               task_mode,city,max_executors,task_budget_cap_kop,unit_label,unit_rate_kop)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (data.title.strip(), data.description.strip(), data.category.strip(), reward,
              status, account["id"], data.deadline, data.pricing_model, data.norm_minutes,
-             data.difficulty, data.urgency, reward, reserve, moderation, 1, room_id,
-             project_id, stage_id, data.task_mode, data.city.strip()),
+             data.difficulty, data.urgency, reward, 0, moderation, 1, room_id,
+             project_id, stage_id, data.task_mode, data.city.strip(), data.max_executors,
+             int(data.task_budget_cap_rub) * 100 if data.task_budget_cap_rub is not None else None,
+             data.unit_label.strip(), int(data.unit_rate_rub) * 100 if data.unit_rate_rub is not None else None),
         )
         for pos, item in enumerate(data.criteria):
             conn.execute(
@@ -867,7 +882,7 @@ async def create_room_task(room_id: int, data: TaskIn,
             )
         if status == "available":
             try:
-                reserve_task(conn, room_id, cur.lastrowid, reward, account["id"])
+                reserve_task(conn, room_id, cur.lastrowid, reserve, account["id"])
             except RoomError as error:
                 room_error(error)
         conn.execute(
@@ -974,7 +989,7 @@ async def moderate_room_task(room_id: int, task_id: int, data: ModerationIn,
         if data.decision == "approve":
             # Reserve atomically at publication, never while pending.
             try:
-                reserve_task(conn, room_id, task_id, int(task["reward_kop"]), account["id"])
+                reserve_task(conn, room_id, task_id, int(task["task_budget_cap_kop"] if task["task_budget_cap_kop"] is not None else task["reward_kop"]), account["id"])
             except RoomError as error:
                 room_error(error)
             cur = conn.execute(
@@ -1508,6 +1523,8 @@ def redact_chat_contacts(value: str) -> str:
     return value
 
 def task_base_reward(data: TaskIn) -> int:
+    if data.pricing_model == "unit":
+        return int(data.unit_rate_rub or 0) * 100
     if data.pricing_model == "fixed":
         return int(data.reward_rub or 0) * 100
     amount = BASE_RATE_KOP_PER_HOUR * data.norm_minutes / 60 * data.difficulty * data.urgency
