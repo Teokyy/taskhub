@@ -4,7 +4,7 @@ const initData=tg?.initData||'';
 const headers={'Content-Type':'application/json','X-Telegram-Init-Data':initData};
 const view=document.querySelector('#view');
 const startupParams=new URLSearchParams(window.location.search);
-let me=null,tab=['room','exchange','profile','chats'].includes(startupParams.get('tab'))?startupParams.get('tab'):'exchange',toastTimer,chatPollTimer=null,rooms=[],activeRoom=null,roomBudget=null,renderSequence=0;
+let me=null,tab=['room','exchange','profile','chats'].includes(startupParams.get('tab'))?startupParams.get('tab'):'exchange',toastTimer,chatPollTimer=null,presenceTimer=null,presencePingInFlight=false,rooms=[],activeRoom=null,roomBudget=null,renderSequence=0;
 const rub=n=>(n/100).toLocaleString('ru-RU',{maximumFractionDigits:2})+' ₽';
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const isAdmin=()=>['owner','admin'].includes(activeRoom?.room_role);
@@ -111,8 +111,9 @@ function setTab(next){tab=(next==='home'||next==='mine'||next==='balance')?'prof
 async function toggleWorkMode(){if(!activeRoom?.id)return toast('Сначала выбери рабочую комнату');const next=workMode()==='customer'?'executor':'customer';try{await api('/rooms/'+activeRoom.id+'/mode',{method:'PUT',body:JSON.stringify({mode:next})});activeRoom={...activeRoom,work_mode:next};toast(next==='customer'?'Режим изменён: заказчик':'Режим изменён: исполнитель');render()}catch(e){toast(e.message)}}
 function greeting(){const h=new Date().getHours();return h<6?'Доброй ночи':h<12?'Доброе утро':h<18?'Добрый день':'Добрый вечер'}
 function startPresenceHeartbeat(){
- const ping=()=>api('/presence',{method:'POST'}).catch(()=>{});
- ping();setInterval(ping,60000);
+ if(presenceTimer)return;
+ const ping=async()=>{if(document.hidden||presencePingInFlight)return;presencePingInFlight=true;try{await api('/presence',{method:'POST'})}catch{}finally{presencePingInFlight=false}};
+ ping();presenceTimer=setInterval(ping,60000);
 }
 
 let onboardingState={role:'both',categories:[],tree:[],step:1};
