@@ -435,6 +435,13 @@ class ReviewIn(BaseModel):
     comment: str = Field(default="", max_length=2000)
     quality: str = Field(default="good")
 
+class AssignmentReviewIn(BaseModel):
+    decision: str = Field(pattern="^(accept|revision|reject)$")
+    comment: str = Field(default="", max_length=2000)
+    quality: str = Field(default="good")
+    approved_quantity: int | None = Field(default=None, ge=0, le=100000000)
+
+
 class ModerationIn(BaseModel):
     decision: str = Field(pattern="^(approve|reject)$")
     comment: str = Field(default="",max_length=2000)
@@ -1054,6 +1061,119 @@ async def moderate_room_task(room_id: int, task_id: int, data: ModerationIn,
         title = task["title"]
     await notify_room(room_id, ("✅ Задача одобрена и опубликована" if data.decision == "approve" else "❌ Задача отклонена") + f"\n«{title}»" + (f"\nПричина: {data.comment.strip()}" if data.comment.strip() else ""))
     return {"ok": True, "status": new_status}
+
+
+@app.post("/api/rooms/{room_id}/tasks/{task_id}/assignments/{assignment_id}/review")
+async def review_task_assignment(room_id: int, task_id: int, assignment_id: int,
+                                 data: AssignmentReviewIn,
+                                 x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    if data.decision in ("revision", "reject") and not data.comment.strip():
+        raise HTTPException(400, "Укажи причину")
+    if data.quality not in QUALITY_FACTORS:
+        raise HTTPException(400, "Неизвестная оценка качества")
+    if data.quality != "good" and not data.comment.strip():
+        raise HTTPException(400, "Для нестандартной оценки качества укажи обоснование")
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_mode(conn, room_id, account["id"], "customer")
+        except RoomError as error:
+            room_error(error)
+        row = conn.execute(
+            """SELECT t.*,a.executor_id,a.status assignment_status,a.agreed_reward_kop,
+                      a.requested_quantity,a.id assignment_id
+               FROM tasks t JOIN task_assignments a ON a.task_id=t.id
+               WHERE t.id=? AND t.room_id=? AND a.id=? AND t.created_by=?
+                 AND a.status='submitted'""",
+            (task_id, room_id, assignment_id, account["id"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(409, "Сдача не найдена или уже рассмотрена")
+        if data.decision == "accept":
+            if row["pricing_model"] == "unit":
+                if data.approved_quantity is None:
+                    raise HTTPException(422, "Подтверди количество принятых единиц")
+                if data.approved_quantity > int(row["requested_quantity"]):
+                    raise HTTPException(422, "Нельзя подтвердить больше единиц, чем сдал исполнитель")
+                base_amount = int(row["unit_rate_kop"] or 0) * data.approved_quantity
+            else:
+                base_amount = int(row["agreed_reward_kop"] or row["reward_kop"] or 0)
+            amount = int(round(base_amount * QUALITY_FACTORS[data.quality]))
+            try:
+                spend_task_amount(conn, room_id, task_id, account["id"], amount)
+            except RoomError as error:
+                room_error(error)
+            conn.execute(
+                """UPDATE task_assignments SET status='accepted',approved_quantity=?,
+                   quality_factor=?,review_comment=?,reviewed_at=CURRENT_TIMESTAMP,
+                   updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='submitted'""",
+                (int(data.approved_quantity or 0), QUALITY_FACTORS[data.quality],
+                 data.comment.strip(), assignment_id),
+            )
+            conn.execute(
+                """INSERT INTO ledger(user_id,task_id,room_id,amount_kop,kind,note)
+                   VALUES(?,?,?,?,?,?)""",
+                (row["executor_id"], task_id, room_id, amount,
+                 f"task_assignment_earning_{assignment_id}",
+                 f"Принята сдача #{assignment_id}; качество: {data.quality}; единиц: {int(data.approved_quantity or 0)}"),
+            )
+            conn.execute(
+                """INSERT INTO task_assignment_payouts(
+                       assignment_id,task_id,room_id,executor_id,amount_kop,status)
+                   VALUES(?,?,?,?,?,'pending')""",
+                (assignment_id, task_id, room_id, row["executor_id"], amount),
+            )
+            next_status = "accepted"
+        else:
+            next_status = "revision" if data.decision == "revision" else "rejected"
+            conn.execute(
+                """UPDATE task_assignments SET status=?,review_comment=?,
+                   reviewed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND status='submitted'""",
+                (next_status, data.comment.strip(), assignment_id),
+            )
+        active = conn.execute(
+            """SELECT COUNT(*) n FROM task_assignments
+               WHERE task_id=? AND status IN ('in_progress','submitted','revision')""",
+            (task_id,),
+        ).fetchone()["n"]
+        open_capacity = conn.execute(
+            """SELECT COUNT(*) n FROM task_assignments WHERE task_id=?
+               AND status NOT IN ('cancelled')""", (task_id,)
+        ).fetchone()["n"]
+        if int(active):
+            task_status = "in_progress" if next_status != "revision" else "revision"
+        elif int(row["budget_reserved_kop"] or 0) <= (amount if data.decision == "accept" else 0):
+            task_status = "accepted" if data.decision == "accept" else "rejected"
+        elif int(open_capacity) < int(row["max_executors"] or 1):
+            task_status = "available"
+        else:
+            task_status = "accepted" if data.decision == "accept" else "rejected"
+        conn.execute(
+            "UPDATE tasks SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND room_id=?",
+            (task_status, task_id, room_id),
+        )
+        conn.execute(
+            """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status,details)
+               VALUES(?,?,?,?,?,?)""",
+            (task_id, account["id"], "assignment_" + data.decision,
+             row["assignment_status"], next_status,
+             f"assignment_id={assignment_id};approved_quantity={data.approved_quantity};{data.comment.strip()}"),
+        )
+        executor = conn.execute(
+            "SELECT telegram_id FROM users WHERE id=?", (row["executor_id"],)
+        ).fetchone()
+        title = row["title"]
+    message = {"accepted": "✅ Работа принята", "revision": "🛠 Нужна доработка",
+               "rejected": "❌ Работа отклонена"}[next_status] + f"\n«{title}»"
+    if data.comment.strip():
+        message += f"\nКомментарий: {data.comment.strip()}"
+    await notify_room(room_id, message)
+    if executor:
+        await notify_telegram(executor["telegram_id"], message)
+    return {"ok": True, "assignment_id": assignment_id, "status": next_status,
+            "task_status": task_status}
 
 
 @app.post("/api/rooms/{room_id}/tasks/{task_id}/review")
