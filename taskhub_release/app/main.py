@@ -587,16 +587,20 @@ def room_tasks(room_id: int, status: str = "available",
             room_error(error)
         if status == "mine":
             rows = conn.execute(
-                """SELECT * FROM tasks WHERE room_id=? AND created_by=?
-                   UNION
-                   SELECT * FROM tasks WHERE room_id=? AND assignee_id=?
-                   ORDER BY id DESC""",
-                (room_id, account["id"], room_id, account["id"]),
+                """SELECT DISTINCT t.* FROM tasks t
+                   LEFT JOIN task_assignments a ON a.task_id=t.id
+                   WHERE t.room_id=? AND (t.created_by=? OR a.executor_id=?)
+                   ORDER BY t.id DESC""",
+                (room_id, account["id"], account["id"]),
             ).fetchall()
         elif status == "available":
             rows = conn.execute(
-                """SELECT * FROM tasks WHERE room_id=? AND status='available'
-                   AND moderation_status='approved' ORDER BY id DESC""", (room_id,)
+                """SELECT t.* FROM tasks t WHERE t.room_id=?
+                   AND t.status IN ('available','in_progress')
+                   AND t.moderation_status='approved'
+                   AND (SELECT COUNT(*) FROM task_assignments a WHERE a.task_id=t.id
+                        AND a.status IN ('in_progress','submitted','revision')) < t.max_executors
+                   AND t.budget_reserved_kop>0 ORDER BY t.id DESC""", (room_id,)
             ).fetchall()
         elif status == "all":
             rows = conn.execute(
@@ -609,7 +613,18 @@ def room_tasks(room_id: int, status: str = "available",
             ).fetchall()
         else:
             raise HTTPException(400, "Неизвестный фильтр задач")
-        return [dict(row) for row in rows]
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["assignments"] = [dict(a) for a in conn.execute(
+                """SELECT a.*,u.first_name executor_name,u.username executor_username,
+                          p.status payout_status,p.executor_comment payout_comment,p.amount_kop payout_amount_kop
+                   FROM task_assignments a JOIN users u ON u.id=a.executor_id
+                   LEFT JOIN task_assignment_payouts p ON p.assignment_id=a.id
+                   WHERE a.task_id=? ORDER BY a.id""", (row["id"],)
+            ).fetchall()]
+            result.append(item)
+        return result
 
 
 @app.get("/api/rooms/{room_id}/projects")
@@ -1299,6 +1314,112 @@ async def confirm_room_task_payout(room_id: int, task_id: int, data: PayoutConfi
     await notify_room(room_id, ("✅ Исполнитель подтвердил получение выплаты" if data.received else "⚠️ Исполнитель сообщил, что не получил выплату") + f" по задаче «{title}».")
     if creator and not data.received:
         await notify_telegram(creator["telegram_id"], f"⚠️ По задаче «{title}» открыт спор: исполнитель не получил выплату.")
+    return {"ok": True, "status": status}
+
+
+@app.post("/api/rooms/{room_id}/assignments/{assignment_id}/payout-confirmation")
+async def confirm_assignment_payout(room_id: int, assignment_id: int, data: PayoutConfirmationIn,
+                                    x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    if not data.received and not data.comment.strip():
+        raise HTTPException(400, "Опиши, почему выплата не получена")
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_mode(conn, room_id, account["id"], "executor")
+        except RoomError as error:
+            room_error(error)
+        payout = conn.execute(
+            """SELECT p.*,t.title FROM task_assignment_payouts p
+               JOIN tasks t ON t.id=p.task_id
+               WHERE p.assignment_id=? AND p.room_id=? AND p.executor_id=?""",
+            (assignment_id, room_id, account["id"]),
+        ).fetchone()
+        if not payout or payout["status"] != "pending":
+            raise HTTPException(409, "Подтверждение выплаты не найдено или уже обработано")
+        status = "received" if data.received else "disputed"
+        conn.execute(
+            """UPDATE task_assignment_payouts SET status=?,executor_comment=?,
+               updated_at=CURRENT_TIMESTAMP WHERE assignment_id=? AND status='pending'""",
+            (status, data.comment.strip(), assignment_id),
+        )
+        conn.execute(
+            """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status,details)
+               VALUES(?,?,?, 'accepted','accepted',?)""",
+            (payout["task_id"], account["id"],
+             "assignment_payout_received" if data.received else "assignment_payout_disputed",
+             f"assignment_id={assignment_id};{data.comment.strip()}"),
+        )
+        creator = conn.execute(
+            "SELECT u.telegram_id FROM tasks t JOIN users u ON u.id=t.created_by WHERE t.id=?",
+            (payout["task_id"],),
+        ).fetchone()
+    await notify_room(room_id, ("✅ Исполнитель подтвердил получение выплаты" if data.received else
+                                "⚠️ Исполнитель сообщил, что не получил выплату") + f" по задаче «{payout['title']}».")
+    if creator and not data.received:
+        await notify_telegram(creator["telegram_id"], f"⚠️ Спор по выплате исполнителю за «{payout['title']}».")
+    return {"ok": True, "status": status}
+
+
+@app.get("/api/rooms/{room_id}/assignment-payout-disputes")
+def assignment_payout_disputes(room_id: int,
+                               x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+        except RoomError as error:
+            room_error(error)
+        rows = conn.execute(
+            """SELECT p.*,a.id assignment_id,t.title,u.first_name executor_name,
+                      u.username executor_username,c.first_name creator_name
+               FROM task_assignment_payouts p
+               JOIN task_assignments a ON a.id=p.assignment_id
+               JOIN tasks t ON t.id=p.task_id
+               JOIN users u ON u.id=p.executor_id
+               JOIN users c ON c.id=t.created_by
+               WHERE p.room_id=? AND p.status='disputed'
+               ORDER BY p.updated_at,p.assignment_id""", (room_id,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+@app.post("/api/rooms/{room_id}/assignment-payout-disputes/{assignment_id}/resolve")
+async def resolve_assignment_payout_dispute(room_id: int, assignment_id: int,
+                                            data: PayoutDisputeResolveIn,
+                                            x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    if data.decision == "return_to_pending" and not data.comment.strip():
+        raise HTTPException(400, "Укажи, что нужно сделать для выплаты")
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+        except RoomError as error:
+            room_error(error)
+        payout = conn.execute(
+            """SELECT p.*,t.title,u.telegram_id FROM task_assignment_payouts p
+               JOIN tasks t ON t.id=p.task_id JOIN users u ON u.id=p.executor_id
+               WHERE p.assignment_id=? AND p.room_id=? AND p.status='disputed'""",
+            (assignment_id, room_id),
+        ).fetchone()
+        if not payout:
+            raise HTTPException(404, "Спор по выплате не найден")
+        status = "received" if data.decision == "confirm_paid" else "pending"
+        conn.execute(
+            """UPDATE task_assignment_payouts SET status=?,moderator_id=?,moderator_comment=?,
+               updated_at=CURRENT_TIMESTAMP WHERE assignment_id=? AND status='disputed'""",
+            (status, account["id"], data.comment.strip(), assignment_id),
+        )
+        conn.execute(
+            """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status,details)
+               VALUES(?,?, 'assignment_payout_dispute_resolved','disputed',?,?)""",
+            (payout["task_id"], account["id"], status, f"assignment_id={assignment_id};{data.comment.strip()}"),
+        )
+    await notify_telegram(payout["telegram_id"], f"Решение модерации по выплате за «{payout['title']}»: " +
+                          ("выплата подтверждена." if status == "received" else "выплата возвращена в ожидание."))
+    await notify_room(room_id, f"Модерация выплаты по задаче «{payout['title']}» завершена.")
     return {"ok": True, "status": status}
 
 
