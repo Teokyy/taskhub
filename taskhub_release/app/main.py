@@ -1197,11 +1197,13 @@ async def review_task_assignment(room_id: int, task_id: int, assignment_id: int,
             "SELECT COUNT(*) n FROM task_assignments WHERE task_id=? AND status='accepted'",
             (task_id,),
         ).fetchone()["n"]
+        next_base_minimum = int(row["unit_rate_kop"] or 0) if row["pricing_model"] == "unit" else int(row["reward_kop"] or 0)
+        next_minimum_payout = int(round(next_base_minimum * max(QUALITY_FACTORS.values())))
+        remaining_reserve = int(row["budget_reserved_kop"] or 0) - (amount if data.decision == "accept" else 0)
         if int(active):
             task_status = "in_progress"
         elif (row["task_budget_cap_kop"] is not None
-              and int(row["budget_reserved_kop"] or 0) -
-                  (amount if data.decision == "accept" else 0) <= 0):
+              and remaining_reserve < next_minimum_payout):
             task_status = "accepted" if int(accepted_count) else "rejected"
         elif int(open_capacity) < int(row["max_executors"] or 1):
             task_status = "available"
