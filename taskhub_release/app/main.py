@@ -1169,6 +1169,11 @@ async def review_task_assignment(room_id: int, task_id: int, assignment_id: int,
             task_status = "available"
         else:
             task_status = "accepted" if data.decision == "accept" else "rejected"
+        if task_status in ("accepted", "rejected", "cancelled", "not_completed"):
+            try:
+                release_task(conn, room_id, task_id, account["id"], "released")
+            except RoomError as error:
+                room_error(error)
         conn.execute(
             "UPDATE tasks SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND room_id=?",
             (task_status, task_id, room_id),
