@@ -320,6 +320,8 @@ class TaskIn(BaseModel):
             raise ValueError("Для задания IRL укажи город")
         if self.pricing_model not in {"fixed", "normative", "unit"}:
             raise ValueError("Модель оплаты: fixed, normative или unit")
+        if self.task_budget_cap_rub is not None and self.task_budget_cap_rub <= 0:
+            raise ValueError("Лимит бюджета задания должен быть больше нуля")
         if self.max_executors > 1 and self.task_budget_cap_rub is None:
             raise ValueError("Для нескольких исполнителей задай лимит бюджета задачи")
         if self.pricing_model == "unit":
@@ -327,8 +329,8 @@ class TaskIn(BaseModel):
                 raise ValueError("Для сдельной оплаты укажи ставку за единицу")
             if not self.unit_label.strip():
                 raise ValueError("Укажи, за какую единицу начисляется оплата")
-            if self.task_budget_cap_rub is None:
-                raise ValueError("Для сдельной оплаты обязательно задай лимит бюджета задачи")
+            if self.task_budget_cap_rub is None or self.task_budget_cap_rub <= 0:
+                raise ValueError("Для сдельной оплаты задай положительный лимит бюджета задачи")
         if self.difficulty not in DIFFICULTY_FACTORS:
             raise ValueError("Недопустимый коэффициент сложности")
         if self.urgency not in URGENCY_FACTORS:
