@@ -1444,7 +1444,7 @@ def room_payout_disputes(room_id: int,
             room_error(error)
         rows = conn.execute(
             """SELECT p.*,t.title,t.reward_kop,u.first_name executor_name,
-                      u.username executor_username,c.first_name creator_name
+                      u.username executor_username,c.first_name creator_name,NULL assignment_id
                FROM room_task_payouts p
                JOIN tasks t ON t.id=p.task_id
                JOIN users u ON u.id=p.executor_id
@@ -1452,7 +1452,17 @@ def room_payout_disputes(room_id: int,
                WHERE p.room_id=? AND p.status='disputed'
                ORDER BY p.updated_at,p.task_id""", (room_id,)
         ).fetchall()
-        return [dict(row) for row in rows]
+        assignment_rows = conn.execute(
+            """SELECT p.*,p.amount_kop reward_kop,t.title,u.first_name executor_name,
+                      u.username executor_username,c.first_name creator_name
+               FROM task_assignment_payouts p
+               JOIN tasks t ON t.id=p.task_id
+               JOIN users u ON u.id=p.executor_id
+               JOIN users c ON c.id=t.created_by
+               WHERE p.room_id=? AND p.status='disputed'
+               ORDER BY p.updated_at,p.assignment_id""", (room_id,)
+        ).fetchall()
+        return [dict(row) for row in rows] + [dict(row) for row in assignment_rows]
 
 
 @app.post("/api/rooms/{room_id}/payout-disputes/{task_id}/resolve")
