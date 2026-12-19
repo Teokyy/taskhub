@@ -80,8 +80,10 @@ def set_work_mode(conn: sqlite3.Connection, room_id: int, user_id: int, new_mode
     # while submitted work awaits their decision. revision blocks both roles.
     if old_mode == "executor" or (old_mode is None and new_mode == "customer"):
         blocked = conn.execute(
-            """SELECT id,status FROM tasks
-               WHERE room_id=? AND assignee_id=? AND status IN ('in_progress','revision')
+            """SELECT t.id,t.status FROM tasks t
+               WHERE t.room_id=? AND EXISTS(
+                   SELECT 1 FROM task_assignments a WHERE a.task_id=t.id
+                   AND a.executor_id=? AND a.status IN ('in_progress','revision'))
                LIMIT 1""",
             (room_id, user_id),
         ).fetchone()
@@ -92,8 +94,10 @@ def set_work_mode(conn: sqlite3.Connection, room_id: int, user_id: int, new_mode
             )
     if old_mode == "customer" or (old_mode is None and new_mode == "executor"):
         blocked = conn.execute(
-            """SELECT id,status FROM tasks
-               WHERE room_id=? AND created_by=? AND status IN ('submitted','revision')
+            """SELECT t.id,t.status FROM tasks t
+               WHERE t.room_id=? AND t.created_by=? AND EXISTS(
+                   SELECT 1 FROM task_assignments a WHERE a.task_id=t.id
+                   AND a.status IN ('submitted','revision'))
                LIMIT 1""",
             (room_id, user_id),
         ).fetchone()
