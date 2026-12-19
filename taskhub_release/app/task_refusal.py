@@ -14,6 +14,23 @@ def refuse_task(conn, room_id: int, task_id: int, user_id: int) -> None:
             "Эту задачу нельзя освободить: она уже изменилась или не назначена тебе",
             409,
         )
+    has_assignments = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_assignments'"
+    ).fetchone() is not None
+    if not has_assignments:
+        cur = conn.execute(
+            """UPDATE tasks SET status='available',assignee_id=NULL,updated_at=CURRENT_TIMESTAMP
+               WHERE id=? AND room_id=? AND assignee_id=? AND status='in_progress'""",
+            (task_id, room_id, user_id),
+        )
+        if cur.rowcount != 1:
+            raise RoomError("Эту задачу нельзя освободить: она уже изменилась или не назначена тебе", 409)
+        conn.execute(
+            """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status,details)
+               VALUES(?,?,'executor_refused','in_progress','available','Исполнитель отказался от задачи')""",
+            (task_id, user_id),
+        )
+        return
     cur = conn.execute(
         """UPDATE task_assignments SET status='cancelled',updated_at=CURRENT_TIMESTAMP
            WHERE task_id=? AND executor_id=? AND status IN ('in_progress','revision')""",
