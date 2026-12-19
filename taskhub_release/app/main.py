@@ -1178,9 +1178,9 @@ async def review_task_assignment(room_id: int, task_id: int, assignment_id: int,
         if int(active):
             task_status = "in_progress"
         elif (row["task_budget_cap_kop"] is not None
-              and int(row["budget_reserved_kop"] or 0) <= amount
-              and data.decision == "accept"):
-            task_status = "accepted"
+              and int(row["budget_reserved_kop"] or 0) -
+                  (amount if data.decision == "accept" else 0) <= 0):
+            task_status = "accepted" if int(accepted_count) else "rejected"
         elif int(open_capacity) < int(row["max_executors"] or 1):
             task_status = "available"
         else:
