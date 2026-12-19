@@ -964,6 +964,7 @@ class RoomApiIntegrationTests(unittest.TestCase):
         owner = self.headers("owner-token")
         worker = self.headers("worker-token")
         reviewer = self.headers("reviewer-token")
+        third = self.headers("third-token")
         room_id = self.client.get("/api/rooms", headers=owner).json()[0]["id"]
         self.assertEqual(self.client.put(
             f"/api/rooms/{room_id}/mode", headers=owner, json={"mode": "customer"}
