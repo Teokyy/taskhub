@@ -76,31 +76,48 @@ def set_work_mode(conn: sqlite3.Connection, room_id: int, user_id: int, new_mode
     if old_mode == new_mode:
         return {"room_id": room_id, "work_mode": new_mode, "changed": False}
 
-    # An executor is blocked by work they still owe; a customer is blocked
-    # while submitted work awaits their decision. revision blocks both roles.
+    # Unit tests and older standalone callers may provide only the legacy
+    # room schema. Prefer assignment records when the additive table exists.
+    has_assignments = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_assignments'"
+    ).fetchone() is not None
     if old_mode == "executor" or (old_mode is None and new_mode == "customer"):
-        blocked = conn.execute(
-            """SELECT t.id,t.status FROM tasks t
-               WHERE t.room_id=? AND EXISTS(
-                   SELECT 1 FROM task_assignments a WHERE a.task_id=t.id
-                   AND a.executor_id=? AND a.status IN ('in_progress','revision'))
-               LIMIT 1""",
-            (room_id, user_id),
-        ).fetchone()
+        if has_assignments:
+            blocked = conn.execute(
+                """SELECT t.id,t.status FROM tasks t
+                   WHERE t.room_id=? AND EXISTS(
+                       SELECT 1 FROM task_assignments a WHERE a.task_id=t.id
+                       AND a.executor_id=? AND a.status IN ('in_progress','revision'))
+                   LIMIT 1""",
+                (room_id, user_id),
+            ).fetchone()
+        else:
+            blocked = conn.execute(
+                """SELECT id,status FROM tasks WHERE room_id=? AND assignee_id=?
+                   AND status IN ('in_progress','revision') LIMIT 1""",
+                (room_id, user_id),
+            ).fetchone()
         if blocked:
             raise RoomError(
                 f"Нельзя сменить режим: сначала закрой или отклони задачу №{blocked['id']}",
                 409,
             )
     if old_mode == "customer" or (old_mode is None and new_mode == "executor"):
-        blocked = conn.execute(
-            """SELECT t.id,t.status FROM tasks t
-               WHERE t.room_id=? AND t.created_by=? AND EXISTS(
-                   SELECT 1 FROM task_assignments a WHERE a.task_id=t.id
-                   AND a.status IN ('submitted','revision'))
-               LIMIT 1""",
-            (room_id, user_id),
-        ).fetchone()
+        if has_assignments:
+            blocked = conn.execute(
+                """SELECT t.id,t.status FROM tasks t
+                   WHERE t.room_id=? AND t.created_by=? AND EXISTS(
+                       SELECT 1 FROM task_assignments a WHERE a.task_id=t.id
+                       AND a.status IN ('submitted','revision'))
+                   LIMIT 1""",
+                (room_id, user_id),
+            ).fetchone()
+        else:
+            blocked = conn.execute(
+                """SELECT id,status FROM tasks WHERE room_id=? AND created_by=?
+                   AND status IN ('submitted','revision') LIMIT 1""",
+                (room_id, user_id),
+            ).fetchone()
         if blocked:
             raise RoomError(
                 f"Нельзя сменить режим: сначала рассмотри задачу №{blocked['id']}",
