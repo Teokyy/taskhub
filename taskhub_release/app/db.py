@@ -376,6 +376,63 @@ def init_db():
             _add_column(conn, "tasks", definition)
         _add_column(conn, "tasks", "actual_payment_kop INTEGER CHECK(actual_payment_kop IS NULL OR actual_payment_kop>=0)")
         _add_column(conn, "tasks", "actual_payment_recorded_at TEXT")
+        # Task-level caps and piece-rate terms; NULL cap preserves legacy behavior.
+        for definition in (
+            "max_executors INTEGER NOT NULL DEFAULT 1 CHECK(max_executors BETWEEN 1 AND 100)",
+            "task_budget_cap_kop INTEGER CHECK(task_budget_cap_kop IS NULL OR task_budget_cap_kop>=0)",
+            "unit_label TEXT NOT NULL DEFAULT ''",
+            "unit_rate_kop INTEGER CHECK(unit_rate_kop IS NULL OR unit_rate_kop>=0)",
+        ):
+            _add_column(conn, "tasks", definition)
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS task_assignments(
+                id INTEGER PRIMARY KEY,
+                task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                executor_id INTEGER NOT NULL REFERENCES users(id),
+                status TEXT NOT NULL DEFAULT 'in_progress'
+                    CHECK(status IN ('in_progress','submitted','revision','accepted','rejected','cancelled')),
+                requested_quantity INTEGER NOT NULL DEFAULT 0 CHECK(requested_quantity>=0),
+                approved_quantity INTEGER NOT NULL DEFAULT 0 CHECK(approved_quantity>=0),
+                agreed_reward_kop INTEGER NOT NULL DEFAULT 0 CHECK(agreed_reward_kop>=0),
+                quality_factor REAL NOT NULL DEFAULT 1.0,
+                review_comment TEXT NOT NULL DEFAULT '',
+                claimed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                submitted_at TEXT,
+                reviewed_at TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(task_id,executor_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_task_assignments_task_status ON task_assignments(task_id,status,id);
+            CREATE INDEX IF NOT EXISTS idx_task_assignments_executor_status ON task_assignments(executor_id,status,id DESC);
+            CREATE TABLE IF NOT EXISTS task_assignment_payouts(
+                assignment_id INTEGER PRIMARY KEY REFERENCES task_assignments(id) ON DELETE CASCADE,
+                task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                executor_id INTEGER NOT NULL REFERENCES users(id),
+                amount_kop INTEGER NOT NULL CHECK(amount_kop>=0),
+                status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','received','disputed')),
+                executor_comment TEXT NOT NULL DEFAULT '',
+                moderator_id INTEGER REFERENCES users(id),
+                moderator_comment TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_task_assignment_payouts_queue ON task_assignment_payouts(room_id,status,updated_at);
+        """)
+        # Backfill one assignment per legacy room-task assignee.
+        conn.execute("""INSERT OR IGNORE INTO task_assignments(
+                task_id,executor_id,status,agreed_reward_kop,quality_factor,claimed_at,updated_at)
+            SELECT id,assignee_id,
+                CASE status WHEN 'submitted' THEN 'submitted' WHEN 'revision' THEN 'revision'
+                     WHEN 'accepted' THEN 'accepted' WHEN 'rejected' THEN 'rejected' ELSE 'in_progress' END,
+                reward_kop,COALESCE(quality_factor,1.0),created_at,updated_at
+            FROM tasks WHERE room_id IS NOT NULL AND assignee_id IS NOT NULL""")
+        _add_column(conn, "submissions", "assignment_id INTEGER REFERENCES task_assignments(id)")
+        conn.execute("""UPDATE submissions SET assignment_id=(
+                SELECT a.id FROM task_assignments a
+                WHERE a.task_id=submissions.task_id AND a.executor_id=submissions.user_id
+            ) WHERE assignment_id IS NULL""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_submissions_assignment ON submissions(assignment_id,id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_category_status_created ON tasks(category_id,status,created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_market_tasks_feed ON tasks(room_id,status,id DESC)")
         # Room-scoped indexes are created only after the room migration adds room_id.
