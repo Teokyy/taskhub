@@ -1121,7 +1121,10 @@ async def review_task_assignment(room_id: int, task_id: int, assignment_id: int,
                 base_amount = int(row["agreed_reward_kop"] or row["reward_kop"] or 0)
             amount = int(round(base_amount * QUALITY_FACTORS[data.quality]))
             try:
-                spend_task_amount(conn, room_id, task_id, account["id"], amount)
+                if row["task_budget_cap_kop"] is None:
+                    release_task(conn, room_id, task_id, account["id"], "spent", amount)
+                else:
+                    spend_task_amount(conn, room_id, task_id, account["id"], amount)
             except RoomError as error:
                 room_error(error)
             conn.execute(
@@ -1163,14 +1166,14 @@ async def review_task_assignment(room_id: int, task_id: int, assignment_id: int,
                AND status NOT IN ('cancelled')""", (task_id,)
         ).fetchone()["n"]
         if int(active):
-            task_status = "in_progress" if next_status != "revision" else "revision"
+            task_status = "in_progress"
         elif int(row["budget_reserved_kop"] or 0) <= (amount if data.decision == "accept" else 0):
             task_status = "accepted" if data.decision == "accept" else "rejected"
         elif int(open_capacity) < int(row["max_executors"] or 1):
             task_status = "available"
         else:
             task_status = "accepted" if data.decision == "accept" else "rejected"
-        if task_status in ("accepted", "rejected", "cancelled", "not_completed"):
+        if task_status in ("accepted", "rejected", "cancelled", "not_completed") and row["task_budget_cap_kop"] is not None:
             try:
                 release_task(conn, room_id, task_id, account["id"], "released")
             except RoomError as error:
