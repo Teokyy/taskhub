@@ -1119,7 +1119,10 @@ async def confirm_room_task_payout(room_id: int, task_id: int, data: PayoutConfi
              "accepted", "accepted", data.comment.strip()),
         )
         title = payout["title"]
-        creator = conn.execute("SELECT telegram_id FROM users WHERE id=?", (task_id and conn.execute("SELECT created_by FROM tasks WHERE id=?", (task_id,)).fetchone()["created_by"],)).fetchone()
+        creator = conn.execute(
+            """SELECT u.telegram_id FROM tasks t JOIN users u ON u.id=t.created_by
+               WHERE t.id=? AND t.room_id=?""", (task_id, room_id)
+        ).fetchone()
     await notify_room(room_id, ("✅ Исполнитель подтвердил получение выплаты" if data.received else "⚠️ Исполнитель сообщил, что не получил выплату") + f" по задаче «{title}».")
     if creator and not data.received:
         await notify_telegram(creator["telegram_id"], f"⚠️ По задаче «{title}» открыт спор: исполнитель не получил выплату.")
