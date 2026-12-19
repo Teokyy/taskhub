@@ -302,9 +302,9 @@ async function render(){
 
  }else if(tab==='profile'){
   view.innerHTML='<section class="hello"><h1>Профиль</h1><p>Твои задания, отклики, диалоги и репутация.</p></section><div class="panel muted">Загружаем профиль…</div>';
-  let profile,ownedTasks,finance;try{[profile,ownedTasks,finance]=await Promise.all([api('/market/profile'),api('/market/tasks?status=mine&limit=100&offset=0'),api('/market/ledger')])}catch(e){if(renderToken===renderSequence)view.innerHTML=empty('Не удалось загрузить профиль',e.message,'<button class="btn secondary" onclick="render()">Повторить</button>');return}
+  let profile,ownedTasks,finance,roomTasks=[];try{[profile,ownedTasks,finance]=await Promise.all([api('/market/profile'),api('/market/tasks?status=mine&limit=100&offset=0'),api('/market/ledger')]);if(activeRoom?.id){try{roomTasks=await api('/rooms/'+activeRoom.id+'/tasks?status=mine')}catch(e){console.warn('ROOM_PROFILE_TASKS_LOAD_FAILED',e.message)}}}catch(e){if(renderToken===renderSequence)view.innerHTML=empty('Не удалось загрузить профиль',e.message,'<button class="btn secondary" onclick="render()">Повторить</button>');return}
   if(renderToken!==renderSequence)return;
-  me=profile;const mine=(ownedTasks||[]).filter(t=>t.room_id===null||t.room_id===undefined);
+  me=profile;const marketMine=(ownedTasks||[]).filter(t=>t.room_id===null||t.room_id===undefined);const roomMine=(roomTasks||[]);const mine=[...marketMine,...roomMine.filter(rt=>!marketMine.some(mt=>Number(mt.id)===Number(rt.id)))];
   const counts={open:0,in_progress:0,done:0,disputed:0,...(profile.counts||{})};
   const customerTasks=mine.filter(t=>Number(t.created_by)===Number(me.user.id));
   const executorTasks=mine.filter(t=>Number(t.assignee_id)===Number(me.user.id));
