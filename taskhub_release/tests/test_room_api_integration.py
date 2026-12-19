@@ -473,6 +473,31 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertEqual(denied.status_code, 409)
 
 
+    def test_room_accepts_online_and_personal_tasks_without_delivery_fields(self):
+        owner = self.headers("owner-token")
+        room_id = self.client.get("/api/rooms", headers=owner).json()[0]["id"]
+        mode = self.client.put(
+            f"/api/rooms/{room_id}/mode", headers=owner, json={"mode": "customer"}
+        )
+        self.assertEqual(mode.status_code, 200, mode.text)
+        for task_mode, city in (("online", ""), ("irl", "Yekaterinburg")):
+            response = self.client.post(
+                f"/api/rooms/{room_id}/tasks",
+                headers=owner,
+                json={
+                    "title": f"{task_mode} room task",
+                    "reward_rub": 100,
+                    "pricing_model": "fixed",
+                    "task_mode": task_mode,
+                    "city": city,
+                },
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["task_mode"], task_mode)
+            self.assertEqual(response.json()["city"], city)
+            self.assertEqual(response.json()["pickup_address"], "")
+            self.assertEqual(response.json()["delivery_address"], "")
+
     def test_marketplace_and_onboarding_routes_survive_legacy_api_guard(self):
         owner = self.headers("owner-token")
         checks = [
