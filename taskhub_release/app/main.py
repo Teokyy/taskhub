@@ -5,7 +5,7 @@ import base64
 import json
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import secrets
 from datetime import date
@@ -844,12 +844,13 @@ async def create_room_task(room_id: int, data: TaskIn,
         cur = conn.execute(
             """INSERT INTO tasks(title,description,category,reward_kop,status,created_by,
                deadline,pricing_model,norm_minutes,difficulty,urgency,fixed_reward_kop,
-               budget_reserved_kop,moderation_status,criteria_frozen,room_id,project_id,stage_id)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               budget_reserved_kop,moderation_status,criteria_frozen,room_id,project_id,stage_id,
+               task_mode,city)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (data.title.strip(), data.description.strip(), data.category.strip(), reward,
              status, account["id"], data.deadline, data.pricing_model, data.norm_minutes,
              data.difficulty, data.urgency, reward, reserve, moderation, 1, room_id,
-             project_id, stage_id),
+             project_id, stage_id, data.task_mode, data.city.strip()),
         )
         for pos, item in enumerate(data.criteria):
             conn.execute(
