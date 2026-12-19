@@ -23,7 +23,7 @@ from .auth import create_taskhub_session, verify_taskhub_session, verify_telegra
 from .db import connect, init_db
 from .rooms import (RoomError, create_room as create_room_record, list_rooms, set_work_mode as set_room_work_mode, require_admin as require_room_admin, require_member as require_room_member, require_mode as require_room_mode)
 from .room_task_actions import router as room_task_actions_router
-from .room_budgets import get_budget, set_budget_limit, reserve_task, release_task
+from .room_budgets import get_budget, set_budget_limit, reserve_task, release_task, spend_task_amount
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -302,6 +302,10 @@ class TaskIn(BaseModel):
     reward_rub: int | None = Field(default=None, ge=0, le=1000000)
     pricing_model: str = Field(default="fixed")
     norm_minutes: int = Field(default=0, ge=0, le=100000)
+    max_executors: int = Field(default=1, ge=1, le=100)
+    task_budget_cap_rub: int | None = Field(default=None, ge=0, le=100000000)
+    unit_label: str = Field(default="", max_length=80)
+    unit_rate_rub: int | None = Field(default=None, ge=0, le=1000000)
     difficulty: float = Field(default=1.0)
     urgency: float = Field(default=1.0)
     project_id: int | None = None
@@ -314,8 +318,24 @@ class TaskIn(BaseModel):
     def validate_pricing(self):
         if self.task_mode == "irl" and not self.city.strip():
             raise ValueError("Для задания IRL укажи город")
-        if self.pricing_model not in {"fixed", "normative"}:
-            raise ValueError("Модель оплаты: fixed или normative")
+        if self.pricing_model not in {"fixed", "normative", "unit"}:
+            raise ValueError("Модель оплаты: fixed, normative или unit")
+        if self.task_budget_cap_rub is not None and self.task_budget_cap_rub <= 0:
+            raise ValueError("Лимит бюджета задания должен быть больше нуля")
+        if self.max_executors > 1 and self.task_budget_cap_rub is None:
+            raise ValueError("Для нескольких исполнителей задай лимит бюджета задачи")
+        if (self.pricing_model == "fixed" and self.task_budget_cap_rub is not None
+                and self.task_budget_cap_rub < int(round(int(self.reward_rub or 0) * max(QUALITY_FACTORS.values())))):
+            raise ValueError("Лимит задания должен покрывать фиксированную выплату с максимальным коэффициентом качества")
+        if self.pricing_model == "unit":
+            if self.unit_rate_rub is None or self.unit_rate_rub <= 0:
+                raise ValueError("Для сдельной оплаты укажи ставку за единицу")
+            if not self.unit_label.strip():
+                raise ValueError("Укажи, за какую единицу начисляется оплата")
+            if self.task_budget_cap_rub is None or self.task_budget_cap_rub <= 0:
+                raise ValueError("Для сдельной оплаты задай положительный лимит бюджета задачи")
+            if self.task_budget_cap_rub < int(round(self.unit_rate_rub * max(QUALITY_FACTORS.values()))):
+                raise ValueError("Лимит задания должен покрывать хотя бы одну единицу с максимальным коэффициентом качества")
         if self.difficulty not in DIFFICULTY_FACTORS:
             raise ValueError("Недопустимый коэффициент сложности")
         if self.urgency not in URGENCY_FACTORS:
@@ -415,12 +435,20 @@ class MarketNotificationPrefs(BaseModel):
 
 class SubmitIn(BaseModel):
     body: str = Field(min_length=1, max_length=10000)
+    quantity: int = Field(default=0, ge=0, le=100000000)
 
 
 class ReviewIn(BaseModel):
     decision: str = Field(min_length=1, max_length=20)
     comment: str = Field(default="", max_length=2000)
     quality: str = Field(default="good")
+
+class AssignmentReviewIn(BaseModel):
+    decision: str = Field(pattern="^(accept|revision|reject)$")
+    comment: str = Field(default="", max_length=2000)
+    quality: str = Field(default="good")
+    approved_quantity: int | None = Field(default=None, ge=0, le=100000000)
+
 
 class ModerationIn(BaseModel):
     decision: str = Field(pattern="^(approve|reject)$")
@@ -566,16 +594,20 @@ def room_tasks(room_id: int, status: str = "available",
             room_error(error)
         if status == "mine":
             rows = conn.execute(
-                """SELECT * FROM tasks WHERE room_id=? AND created_by=?
-                   UNION
-                   SELECT * FROM tasks WHERE room_id=? AND assignee_id=?
-                   ORDER BY id DESC""",
-                (room_id, account["id"], room_id, account["id"]),
+                """SELECT DISTINCT t.* FROM tasks t
+                   LEFT JOIN task_assignments a ON a.task_id=t.id
+                   WHERE t.room_id=? AND (t.created_by=? OR a.executor_id=?)
+                   ORDER BY t.id DESC""",
+                (room_id, account["id"], account["id"]),
             ).fetchall()
         elif status == "available":
             rows = conn.execute(
-                """SELECT * FROM tasks WHERE room_id=? AND status='available'
-                   AND moderation_status='approved' ORDER BY id DESC""", (room_id,)
+                """SELECT t.* FROM tasks t WHERE t.room_id=?
+                   AND t.status IN ('available','in_progress','submitted')
+                   AND t.moderation_status='approved'
+                   AND (SELECT COUNT(*) FROM task_assignments a WHERE a.task_id=t.id
+                        AND a.status<>'cancelled') < t.max_executors
+                   AND t.budget_reserved_kop>0 ORDER BY t.id DESC""", (room_id,)
             ).fetchall()
         elif status == "all":
             rows = conn.execute(
@@ -588,7 +620,19 @@ def room_tasks(room_id: int, status: str = "available",
             ).fetchall()
         else:
             raise HTTPException(400, "Неизвестный фильтр задач")
-        return [dict(row) for row in rows]
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["assignments"] = [dict(a) for a in conn.execute(
+                """SELECT a.*,u.first_name executor_name,u.username executor_username,
+                          p.status payout_status,p.executor_comment payout_comment,p.amount_kop payout_amount_kop,
+                          (SELECT s.body FROM submissions s WHERE s.assignment_id=a.id ORDER BY s.id DESC LIMIT 1) submission_body
+                   FROM task_assignments a JOIN users u ON u.id=a.executor_id
+                   LEFT JOIN task_assignment_payouts p ON p.assignment_id=a.id
+                   WHERE a.task_id=? ORDER BY a.id""", (row["id"],)
+            ).fetchall()]
+            result.append(item)
+        return result
 
 
 @app.get("/api/rooms/{room_id}/projects")
@@ -783,6 +827,7 @@ def room_review_queue(room_id: int,
                    SELECT MAX(id) FROM submissions WHERE task_id=t.id
                )
                WHERE t.room_id=? AND t.created_by=? AND t.status='submitted'
+                 AND t.max_executors=1
                ORDER BY t.id""",
             (room_id, account["id"]),
         ).fetchall()
@@ -848,17 +893,19 @@ async def create_room_task(room_id: int, data: TaskIn,
                 raise HTTPException(404, "Проект не найден в этой комнате")
         status = "pending" if room["moderation_enabled"] else "available"
         moderation = "pending" if room["moderation_enabled"] else "approved"
-        reserve = 0
+        reserve = int(data.task_budget_cap_rub) * 100 if data.task_budget_cap_rub is not None else reward
         cur = conn.execute(
             """INSERT INTO tasks(title,description,category,reward_kop,status,created_by,
                deadline,pricing_model,norm_minutes,difficulty,urgency,fixed_reward_kop,
                budget_reserved_kop,moderation_status,criteria_frozen,room_id,project_id,stage_id,
-               task_mode,city)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               task_mode,city,max_executors,task_budget_cap_kop,unit_label,unit_rate_kop)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (data.title.strip(), data.description.strip(), data.category.strip(), reward,
              status, account["id"], data.deadline, data.pricing_model, data.norm_minutes,
-             data.difficulty, data.urgency, reward, reserve, moderation, 1, room_id,
-             project_id, stage_id, data.task_mode, data.city.strip()),
+             data.difficulty, data.urgency, reward, 0, moderation, 1, room_id,
+             project_id, stage_id, data.task_mode, data.city.strip(), data.max_executors,
+             int(data.task_budget_cap_rub) * 100 if data.task_budget_cap_rub is not None else None,
+             data.unit_label.strip(), int(data.unit_rate_rub) * 100 if data.unit_rate_rub is not None else None),
         )
         for pos, item in enumerate(data.criteria):
             conn.execute(
@@ -867,7 +914,7 @@ async def create_room_task(room_id: int, data: TaskIn,
             )
         if status == "available":
             try:
-                reserve_task(conn, room_id, cur.lastrowid, reward, account["id"])
+                reserve_task(conn, room_id, cur.lastrowid, reserve, account["id"])
             except RoomError as error:
                 room_error(error)
         conn.execute(
@@ -891,24 +938,57 @@ async def claim_room_task(room_id: int, task_id: int,
         except RoomError as error:
             room_error(error)
         task = conn.execute(
-            """SELECT * FROM tasks WHERE id=? AND room_id=? AND status='available'
-               AND moderation_status='approved'""", (task_id, room_id)
+            """SELECT * FROM tasks WHERE id=? AND room_id=?
+               AND status IN ('available','in_progress','submitted') AND moderation_status='approved'""",
+            (task_id, room_id)
         ).fetchone()
         if not task:
             raise HTTPException(409, "Задача недоступна")
         if task["created_by"] == account["id"]:
             raise HTTPException(403, "Нельзя взять собственную задачу")
-        cur = conn.execute(
-            """UPDATE tasks SET status='in_progress',assignee_id=?,updated_at=CURRENT_TIMESTAMP
-               WHERE id=? AND room_id=? AND status='available'""",
-            (account["id"], task_id, room_id),
-        )
-        if cur.rowcount != 1:
-            raise HTTPException(409, "Задача уже занята")
-        conn.execute(
-            """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status)
-               VALUES(?,?,'claimed','available','in_progress')""",
+        existing = conn.execute(
+            "SELECT id FROM task_assignments WHERE task_id=? AND executor_id=?",
             (task_id, account["id"]),
+        ).fetchone()
+        if existing:
+            raise HTTPException(409, "Ты уже взял эту задачу")
+        executor_count = conn.execute(
+            """SELECT COUNT(*) n FROM task_assignments
+               WHERE task_id=? AND status<>'cancelled'""",
+            (task_id,),
+        ).fetchone()["n"]
+        if int(executor_count) >= int(task["max_executors"] or 1):
+            raise HTTPException(409, "Все места исполнителей уже заняты")
+        active_count = conn.execute(
+            """SELECT COUNT(*) n FROM task_assignments WHERE task_id=?
+               AND status IN ('in_progress','submitted','revision')""",
+            (task_id,),
+        ).fetchone()["n"]
+        base_minimum = int(task["unit_rate_kop"] or 0) if task["pricing_model"] == "unit" else int(task["reward_kop"] or 0)
+        minimum_payout = int(round(base_minimum * max(QUALITY_FACTORS.values())))
+        minimum_commitment = minimum_payout * (int(active_count) + 1)
+        if (task["task_budget_cap_kop"] is not None
+                and int(task["budget_reserved_kop"] or 0) < minimum_commitment):
+            raise HTTPException(409, "Остатка бюджета не хватит на минимальную выплату всем активным исполнителям")
+        conn.execute(
+            """INSERT INTO task_assignments(task_id,executor_id,agreed_reward_kop)
+               VALUES(?,?,?)""",
+            (task_id, account["id"], int(task["reward_kop"] or 0)),
+        )
+        if task["assignee_id"] is None:
+            conn.execute(
+                "UPDATE tasks SET assignee_id=? WHERE id=? AND room_id=? AND assignee_id IS NULL",
+                (account["id"], task_id, room_id),
+            )
+        conn.execute(
+            """UPDATE tasks SET status='in_progress',updated_at=CURRENT_TIMESTAMP
+               WHERE id=? AND room_id=? AND status IN ('available','in_progress')""",
+            (task_id, room_id),
+        )
+        conn.execute(
+            """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status,details)
+               VALUES(?,?,'claimed',?,'in_progress',?)""",
+            (task_id, account["id"], task["status"], "assignment_created"),
         )
         title = task["title"]
     await notify_room(room_id, f"👀 Задачу «{title}» взяли в работу. Исполнитель: {account.get('first_name') or 'Участник'}")
@@ -926,24 +1006,37 @@ async def submit_room_task(room_id: int, task_id: int, data: SubmitIn,
         except RoomError as error:
             room_error(error)
         task = conn.execute(
-            """SELECT * FROM tasks WHERE id=? AND room_id=? AND assignee_id=?
-               AND status IN ('in_progress','revision')""",
+            """SELECT t.*,a.id assignment_id,a.status assignment_status
+               FROM tasks t JOIN task_assignments a ON a.task_id=t.id
+               WHERE t.id=? AND t.room_id=? AND a.executor_id=?
+                 AND a.status IN ('in_progress','revision')""",
             (task_id, room_id, account["id"]),
         ).fetchone()
         if not task:
             raise HTTPException(409, "Нельзя сдать эту задачу")
+        if task["pricing_model"] == "unit" and data.quantity <= 0:
+            raise HTTPException(422, "Укажи количество выполненных единиц")
         cur = conn.execute(
-            "INSERT INTO submissions(task_id,user_id,body) VALUES(?,?,?)",
-            (task_id, account["id"], data.body.strip()),
+            "INSERT INTO submissions(task_id,user_id,body,assignment_id) VALUES(?,?,?,?)",
+            (task_id, account["id"], data.body.strip(), task["assignment_id"]),
         )
         conn.execute(
-            "UPDATE tasks SET status='submitted',updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            """UPDATE task_assignments SET status='submitted',requested_quantity=?,
+               submitted_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+               WHERE id=? AND status IN ('in_progress','revision')""",
+            (data.quantity, task["assignment_id"]),
+        )
+        conn.execute(
+            """UPDATE tasks SET status=CASE
+                 WHEN EXISTS(SELECT 1 FROM task_assignments a WHERE a.task_id=tasks.id
+                             AND a.status IN ('in_progress','revision')) THEN 'in_progress'
+                 ELSE 'submitted' END,updated_at=CURRENT_TIMESTAMP WHERE id=?""",
             (task_id,),
         )
         conn.execute(
             """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status,details)
                VALUES(?,?,'submitted',?,'submitted',?)""",
-            (task_id, account["id"], task["status"], f"submission_id={cur.lastrowid}"),
+            (task_id, account["id"], task["assignment_status"], f"assignment_id={task['assignment_id']};submission_id={cur.lastrowid}"),
         )
         title = task["title"]
         creator = conn.execute("SELECT telegram_id FROM users WHERE id=?", (task["created_by"],)).fetchone()
@@ -974,12 +1067,12 @@ async def moderate_room_task(room_id: int, task_id: int, data: ModerationIn,
         if data.decision == "approve":
             # Reserve atomically at publication, never while pending.
             try:
-                reserve_task(conn, room_id, task_id, int(task["reward_kop"]), account["id"])
+                reserve_task(conn, room_id, task_id, int(task["task_budget_cap_kop"] if task["task_budget_cap_kop"] is not None else task["reward_kop"]), account["id"])
             except RoomError as error:
                 room_error(error)
             cur = conn.execute(
                 """UPDATE tasks SET status='available',moderation_status='approved',
-                   budget_reserved_kop=reward_kop,moderation_comment=?,moderated_by=?,
+                   moderation_comment=?,moderated_by=?,
                    moderated_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
                    WHERE id=? AND room_id=? AND status='pending'""",
                 (data.comment.strip(), account["id"], task_id, room_id),
@@ -1007,6 +1100,146 @@ async def moderate_room_task(room_id: int, task_id: int, data: ModerationIn,
     return {"ok": True, "status": new_status}
 
 
+@app.post("/api/rooms/{room_id}/tasks/{task_id}/assignments/{assignment_id}/review")
+async def review_task_assignment(room_id: int, task_id: int, assignment_id: int,
+                                 data: AssignmentReviewIn,
+                                 x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    if data.decision in ("revision", "reject") and not data.comment.strip():
+        raise HTTPException(400, "Укажи причину")
+    if data.quality not in QUALITY_FACTORS:
+        raise HTTPException(400, "Неизвестная оценка качества")
+    if data.quality != "good" and not data.comment.strip():
+        raise HTTPException(400, "Для нестандартной оценки качества укажи обоснование")
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_mode(conn, room_id, account["id"], "customer")
+        except RoomError as error:
+            room_error(error)
+        row = conn.execute(
+            """SELECT t.*,a.executor_id,a.status assignment_status,a.agreed_reward_kop,
+                      a.requested_quantity,a.id assignment_id
+               FROM tasks t JOIN task_assignments a ON a.task_id=t.id
+               WHERE t.id=? AND t.room_id=? AND a.id=? AND t.created_by=?
+                 AND a.status='submitted'""",
+            (task_id, room_id, assignment_id, account["id"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(409, "Сдача не найдена или уже рассмотрена")
+        if data.decision == "accept":
+            if row["pricing_model"] == "unit":
+                if data.approved_quantity is None or data.approved_quantity <= 0:
+                    raise HTTPException(422, "Подтверди положительное количество принятых единиц")
+                if data.approved_quantity > int(row["requested_quantity"]):
+                    raise HTTPException(422, "Нельзя подтвердить больше единиц, чем сдал исполнитель")
+                base_amount = int(row["unit_rate_kop"] or 0) * data.approved_quantity
+            else:
+                base_amount = int(row["agreed_reward_kop"] or row["reward_kop"] or 0)
+            amount = int(round(base_amount * QUALITY_FACTORS[data.quality]))
+            other_active = conn.execute(
+                """SELECT COUNT(*) n FROM task_assignments
+                   WHERE task_id=? AND id<>?
+                     AND status IN ('in_progress','submitted','revision')""",
+                (task_id, assignment_id),
+            ).fetchone()["n"]
+            base_minimum_other = int(row["unit_rate_kop"] or 0) if row["pricing_model"] == "unit" else int(row["reward_kop"] or 0)
+            minimum_other = int(round(base_minimum_other * max(QUALITY_FACTORS.values())))
+            available_for_this = int(row["budget_reserved_kop"] or 0) - int(other_active) * minimum_other
+            if row["task_budget_cap_kop"] is not None and amount > available_for_this:
+                raise HTTPException(409, "Оплата превышает доступный лимит с учётом других исполнителей. Уменьши принятое количество.")
+            try:
+                if row["task_budget_cap_kop"] is None:
+                    release_task(conn, room_id, task_id, account["id"], "spent", amount)
+                else:
+                    spend_task_amount(conn, room_id, task_id, account["id"], amount)
+            except RoomError as error:
+                room_error(error)
+            conn.execute(
+                """UPDATE task_assignments SET status='accepted',approved_quantity=?,
+                   quality_factor=?,review_comment=?,reviewed_at=CURRENT_TIMESTAMP,
+                   updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='submitted'""",
+                (int(data.approved_quantity or 0), QUALITY_FACTORS[data.quality],
+                 data.comment.strip(), assignment_id),
+            )
+            conn.execute(
+                """INSERT INTO ledger(user_id,task_id,room_id,amount_kop,kind,note)
+                   VALUES(?,?,?,?,?,?)""",
+                (row["executor_id"], task_id, room_id, amount,
+                 f"task_assignment_earning_{assignment_id}",
+                 f"Принята сдача #{assignment_id}; качество: {data.quality}; единиц: {int(data.approved_quantity or 0)}"),
+            )
+            conn.execute(
+                """INSERT INTO task_assignment_payouts(
+                       assignment_id,task_id,room_id,executor_id,amount_kop,status)
+                   VALUES(?,?,?,?,?,'pending')""",
+                (assignment_id, task_id, room_id, row["executor_id"], amount),
+            )
+            next_status = "accepted"
+        else:
+            next_status = "revision" if data.decision == "revision" else "rejected"
+            conn.execute(
+                """UPDATE task_assignments SET status=?,review_comment=?,
+                   reviewed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND status='submitted'""",
+                (next_status, data.comment.strip(), assignment_id),
+            )
+        active = conn.execute(
+            """SELECT COUNT(*) n FROM task_assignments
+               WHERE task_id=? AND status IN ('in_progress','submitted','revision')""",
+            (task_id,),
+        ).fetchone()["n"]
+        open_capacity = conn.execute(
+            """SELECT COUNT(*) n FROM task_assignments WHERE task_id=?
+               AND status NOT IN ('cancelled')""", (task_id,)
+        ).fetchone()["n"]
+        accepted_count = conn.execute(
+            "SELECT COUNT(*) n FROM task_assignments WHERE task_id=? AND status='accepted'",
+            (task_id,),
+        ).fetchone()["n"]
+        next_base_minimum = int(row["unit_rate_kop"] or 0) if row["pricing_model"] == "unit" else int(row["reward_kop"] or 0)
+        next_minimum_payout = int(round(next_base_minimum * max(QUALITY_FACTORS.values())))
+        remaining_reserve = int(row["budget_reserved_kop"] or 0) - (amount if data.decision == "accept" else 0)
+        if int(active):
+            task_status = "in_progress"
+        elif (row["task_budget_cap_kop"] is not None
+              and remaining_reserve < next_minimum_payout):
+            task_status = "accepted" if int(accepted_count) else "rejected"
+        elif int(open_capacity) < int(row["max_executors"] or 1):
+            task_status = "available"
+        else:
+            task_status = "accepted" if int(accepted_count) else "rejected"
+        if task_status in ("accepted", "rejected", "cancelled", "not_completed") and row["task_budget_cap_kop"] is not None:
+            try:
+                release_task(conn, room_id, task_id, account["id"], "released")
+            except RoomError as error:
+                room_error(error)
+        conn.execute(
+            "UPDATE tasks SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND room_id=?",
+            (task_status, task_id, room_id),
+        )
+        conn.execute(
+            """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status,details)
+               VALUES(?,?,?,?,?,?)""",
+            (task_id, account["id"], "assignment_" + data.decision,
+             row["assignment_status"], next_status,
+             f"assignment_id={assignment_id};approved_quantity={data.approved_quantity};{data.comment.strip()}"),
+        )
+        executor = conn.execute(
+            "SELECT telegram_id FROM users WHERE id=?", (row["executor_id"],)
+        ).fetchone()
+        title = row["title"]
+    message = {"accepted": "✅ Работа принята", "revision": "🛠 Нужна доработка",
+               "rejected": "❌ Работа отклонена"}[next_status] + f"\n«{title}»"
+    if data.comment.strip():
+        message += f"\nКомментарий: {data.comment.strip()}"
+    await notify_room(room_id, message)
+    if executor:
+        await notify_telegram(executor["telegram_id"], message)
+    return {"ok": True, "assignment_id": assignment_id, "status": next_status,
+            "task_status": task_status}
+
+
 @app.post("/api/rooms/{room_id}/tasks/{task_id}/review")
 async def review_room_task(room_id: int, task_id: int, data: ReviewIn,
                      x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
@@ -1027,7 +1260,7 @@ async def review_room_task(room_id: int, task_id: int, data: ReviewIn,
         except RoomError as error:
             room_error(error)
         task = conn.execute(
-            "SELECT * FROM tasks WHERE id=? AND room_id=? AND status='submitted'",
+            "SELECT * FROM tasks WHERE id=? AND room_id=? AND status='submitted' AND max_executors=1",
             (task_id, room_id),
         ).fetchone()
         if not task:
@@ -1041,6 +1274,12 @@ async def review_room_task(room_id: int, task_id: int, data: ReviewIn,
         )
         if cur.rowcount != 1:
             raise HTTPException(409, "Работа уже рассмотрена")
+        conn.execute(
+            """UPDATE task_assignments SET status=?,quality_factor=?,review_comment=?,
+               reviewed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+               WHERE task_id=? AND status='submitted'""",
+            (new_status, QUALITY_FACTORS[data.quality], data.comment.strip(), task_id),
+        )
         if data.decision == "accept":
             amount = int(round(task["reward_kop"] * QUALITY_FACTORS[data.quality]))
             try:
@@ -1129,6 +1368,112 @@ async def confirm_room_task_payout(room_id: int, task_id: int, data: PayoutConfi
     return {"ok": True, "status": status}
 
 
+@app.post("/api/rooms/{room_id}/assignments/{assignment_id}/payout-confirmation")
+async def confirm_assignment_payout(room_id: int, assignment_id: int, data: PayoutConfirmationIn,
+                                    x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    if not data.received and not data.comment.strip():
+        raise HTTPException(400, "Опиши, почему выплата не получена")
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_mode(conn, room_id, account["id"], "executor")
+        except RoomError as error:
+            room_error(error)
+        payout = conn.execute(
+            """SELECT p.*,t.title FROM task_assignment_payouts p
+               JOIN tasks t ON t.id=p.task_id
+               WHERE p.assignment_id=? AND p.room_id=? AND p.executor_id=?""",
+            (assignment_id, room_id, account["id"]),
+        ).fetchone()
+        if not payout or payout["status"] != "pending":
+            raise HTTPException(409, "Подтверждение выплаты не найдено или уже обработано")
+        status = "received" if data.received else "disputed"
+        conn.execute(
+            """UPDATE task_assignment_payouts SET status=?,executor_comment=?,
+               updated_at=CURRENT_TIMESTAMP WHERE assignment_id=? AND status='pending'""",
+            (status, data.comment.strip(), assignment_id),
+        )
+        conn.execute(
+            """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status,details)
+               VALUES(?,?,?, 'accepted','accepted',?)""",
+            (payout["task_id"], account["id"],
+             "assignment_payout_received" if data.received else "assignment_payout_disputed",
+             f"assignment_id={assignment_id};{data.comment.strip()}"),
+        )
+        creator = conn.execute(
+            "SELECT u.telegram_id FROM tasks t JOIN users u ON u.id=t.created_by WHERE t.id=?",
+            (payout["task_id"],),
+        ).fetchone()
+    await notify_room(room_id, ("✅ Исполнитель подтвердил получение выплаты" if data.received else
+                                "⚠️ Исполнитель сообщил, что не получил выплату") + f" по задаче «{payout['title']}».")
+    if creator and not data.received:
+        await notify_telegram(creator["telegram_id"], f"⚠️ Спор по выплате исполнителю за «{payout['title']}».")
+    return {"ok": True, "status": status}
+
+
+@app.get("/api/rooms/{room_id}/assignment-payout-disputes")
+def assignment_payout_disputes(room_id: int,
+                               x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+        except RoomError as error:
+            room_error(error)
+        rows = conn.execute(
+            """SELECT p.*,a.id assignment_id,t.title,u.first_name executor_name,
+                      u.username executor_username,c.first_name creator_name
+               FROM task_assignment_payouts p
+               JOIN task_assignments a ON a.id=p.assignment_id
+               JOIN tasks t ON t.id=p.task_id
+               JOIN users u ON u.id=p.executor_id
+               JOIN users c ON c.id=t.created_by
+               WHERE p.room_id=? AND p.status='disputed'
+               ORDER BY p.updated_at,p.assignment_id""", (room_id,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+@app.post("/api/rooms/{room_id}/assignment-payout-disputes/{assignment_id}/resolve")
+async def resolve_assignment_payout_dispute(room_id: int, assignment_id: int,
+                                            data: PayoutDisputeResolveIn,
+                                            x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    if data.decision == "return_to_pending" and not data.comment.strip():
+        raise HTTPException(400, "Укажи, что нужно сделать для выплаты")
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+        except RoomError as error:
+            room_error(error)
+        payout = conn.execute(
+            """SELECT p.*,t.title,u.telegram_id FROM task_assignment_payouts p
+               JOIN tasks t ON t.id=p.task_id JOIN users u ON u.id=p.executor_id
+               WHERE p.assignment_id=? AND p.room_id=? AND p.status='disputed'""",
+            (assignment_id, room_id),
+        ).fetchone()
+        if not payout:
+            raise HTTPException(404, "Спор по выплате не найден")
+        status = "received" if data.decision == "confirm_paid" else "pending"
+        conn.execute(
+            """UPDATE task_assignment_payouts SET status=?,moderator_id=?,moderator_comment=?,
+               updated_at=CURRENT_TIMESTAMP WHERE assignment_id=? AND status='disputed'""",
+            (status, account["id"], data.comment.strip(), assignment_id),
+        )
+        conn.execute(
+            """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status,details)
+               VALUES(?,?, 'assignment_payout_dispute_resolved','disputed',?,?)""",
+            (payout["task_id"], account["id"], status, f"assignment_id={assignment_id};{data.comment.strip()}"),
+        )
+    await notify_telegram(payout["telegram_id"], f"Решение модерации по выплате за «{payout['title']}»: " +
+                          ("выплата подтверждена." if status == "received" else "выплата возвращена в ожидание."))
+    await notify_room(room_id, f"Модерация выплаты по задаче «{payout['title']}» завершена.")
+    return {"ok": True, "status": status}
+
+
 @app.get("/api/rooms/{room_id}/payout-disputes")
 def room_payout_disputes(room_id: int,
                          x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
@@ -1141,7 +1486,7 @@ def room_payout_disputes(room_id: int,
             room_error(error)
         rows = conn.execute(
             """SELECT p.*,t.title,t.reward_kop,u.first_name executor_name,
-                      u.username executor_username,c.first_name creator_name
+                      u.username executor_username,c.first_name creator_name,NULL assignment_id
                FROM room_task_payouts p
                JOIN tasks t ON t.id=p.task_id
                JOIN users u ON u.id=p.executor_id
@@ -1149,7 +1494,17 @@ def room_payout_disputes(room_id: int,
                WHERE p.room_id=? AND p.status='disputed'
                ORDER BY p.updated_at,p.task_id""", (room_id,)
         ).fetchall()
-        return [dict(row) for row in rows]
+        assignment_rows = conn.execute(
+            """SELECT p.*,p.amount_kop reward_kop,t.title,u.first_name executor_name,
+                      u.username executor_username,c.first_name creator_name
+               FROM task_assignment_payouts p
+               JOIN tasks t ON t.id=p.task_id
+               JOIN users u ON u.id=p.executor_id
+               JOIN users c ON c.id=t.created_by
+               WHERE p.room_id=? AND p.status='disputed'
+               ORDER BY p.updated_at,p.assignment_id""", (room_id,)
+        ).fetchall()
+        return [dict(row) for row in rows] + [dict(row) for row in assignment_rows]
 
 
 @app.post("/api/rooms/{room_id}/payout-disputes/{task_id}/resolve")
@@ -1508,6 +1863,8 @@ def redact_chat_contacts(value: str) -> str:
     return value
 
 def task_base_reward(data: TaskIn) -> int:
+    if data.pricing_model == "unit":
+        return int(data.unit_rate_rub or 0) * 100
     if data.pricing_model == "fixed":
         return int(data.reward_rub or 0) * 100
     amount = BASE_RATE_KOP_PER_HOUR * data.norm_minutes / 60 * data.difficulty * data.urgency

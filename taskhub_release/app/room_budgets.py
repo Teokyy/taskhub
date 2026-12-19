@@ -184,3 +184,40 @@ def release_task(conn: sqlite3.Connection, room_id: int, task_id: int,
                  (room_id, task_id, actor_id, event_type, actual_spent if event_type == "spent" else amount,
                   f"reserved={amount};actual_spent={actual_spent}" if event_type == "spent" else ""))
     return amount
+
+
+
+def spend_task_amount(conn: sqlite3.Connection, room_id: int, task_id: int,
+                      actor_id: int | None, spent_amount_kop: int) -> int:
+    """Move a partial accepted payout from a task reserve to spent totals."""
+    if spent_amount_kop < 0:
+        raise RoomError("Фактическая выплата не может быть отрицательной", 422)
+    task, project, stage = _task_scope(conn, room_id, task_id)
+    reserved = int(task["budget_reserved_kop"] or 0)
+    if spent_amount_kop > reserved:
+        raise RoomError("Выплата превышает оставшийся резерв задачи", 409)
+    if spent_amount_kop == 0:
+        return 0
+    cur = conn.execute(
+        """UPDATE tasks SET budget_reserved_kop=budget_reserved_kop-?
+           WHERE id=? AND room_id=? AND budget_reserved_kop>=?""",
+        (spent_amount_kop, task_id, room_id, spent_amount_kop),
+    )
+    if cur.rowcount != 1:
+        raise RoomError("Резерв задачи уже изменён, обнови страницу", 409)
+    cur = conn.execute(
+        """UPDATE rooms SET budget_reserved_kop=budget_reserved_kop-?,
+           budget_spent_kop=budget_spent_kop+?
+           WHERE id=? AND budget_reserved_kop>=?""",
+        (spent_amount_kop, spent_amount_kop, room_id, spent_amount_kop),
+    )
+    if cur.rowcount != 1:
+        raise RoomError("Недостаточно зарезервированного бюджета комнаты", 409)
+    _release_project_scope(conn, project, stage, spent_amount_kop, spent_amount_kop)
+    conn.execute(
+        """INSERT INTO budget_events(room_id,task_id,actor_id,event_type,amount_kop,details)
+           VALUES(?,?,?,'spent',?,?)""",
+        (room_id, task_id, actor_id, spent_amount_kop,
+         f"partial_task_payout={spent_amount_kop}"),
+    )
+    return spent_amount_kop

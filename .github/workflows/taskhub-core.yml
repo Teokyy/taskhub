@@ -3,7 +3,7 @@ on:
   push:
     branches: ["refactor/rooms-core"]
   pull_request:
-    branches: ["main"]
+    branches: ["main", "feature/**"]
 jobs:
   python:
     runs-on: ubuntu-latest

@@ -2,9 +2,9 @@ name: TaskHub checks
 
 on:
   push:
-    branches: ["main", "fix/**"]
+    branches: ["main", "fix/**", "feature/**"]
   pull_request:
-    branches: ["main"]
+    branches: ["main", "feature/**"]
 
 jobs:
   checks:
