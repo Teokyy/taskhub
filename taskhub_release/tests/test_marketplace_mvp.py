@@ -96,6 +96,28 @@ class MarketplaceMvpTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["id"]
 
+    def test_marketplace_accepts_online_and_personal_tasks_without_delivery_fields(self):
+        for task_mode, city in (("online", ""), ("irl", "Yekaterinburg")):
+            response = self.client.post(
+                "/api/market/tasks",
+                headers=self.headers("customer"),
+                json={
+                    "title": f"{task_mode} task",
+                    "description": "Task mode regression test",
+                    "category": "Маркетинг / SMM",
+                    "category_id": self.client.get("/api/categories", headers=self.headers("customer")).json()[0]["children"][0]["id"],
+                    "reward_rub": 100,
+                    "pricing_model": "fixed",
+                    "task_mode": task_mode,
+                    "city": city,
+                },
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["task_mode"], task_mode)
+            self.assertEqual(response.json()["city"], city)
+            self.assertEqual(response.json()["pickup_address"], "")
+            self.assertEqual(response.json()["delivery_address"], "")
+
     def test_category_tree_is_seeded_as_two_levels(self):
         response = self.client.get("/api/categories", headers=self.headers("customer"))
         self.assertEqual(response.status_code, 200)
