@@ -3,8 +3,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import urllib.parse
-import urllib.request
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -43,24 +41,36 @@ QUALITY_FACTORS = {"acceptable": 0.9, "good": 1.0, "excellent": 1.1, "outstandin
 async def expire_overdue_tasks():
     while True:
         try:
-            with connect() as conn:
-                rows=conn.execute("""SELECT t.id,t.room_id,t.title,u.telegram_id assignee_chat,c.telegram_id creator_chat
-                    FROM tasks t LEFT JOIN users u ON u.id=t.assignee_id
-                    LEFT JOIN users c ON c.id=t.created_by
-                    WHERE t.deadline IS NOT NULL AND date(t.deadline)<date('now')
-                    AND t.status IN ('available','in_progress','revision')""").fetchall()
-                for row in rows:
-                    cur=conn.execute("""UPDATE tasks SET status='not_completed',updated_at=CURRENT_TIMESTAMP
-                        WHERE id=? AND status IN ('available','in_progress','revision')""",(row["id"],))
-                    if cur.rowcount:
+            notifications = []
+            conn = connect()
+            try:
+                with conn:
+                    rows = conn.execute("""SELECT t.id,t.room_id,t.title,u.telegram_id assignee_chat,c.telegram_id creator_chat
+                        FROM tasks t LEFT JOIN users u ON u.id=t.assignee_id
+                        LEFT JOIN users c ON c.id=t.created_by
+                        WHERE t.deadline IS NOT NULL AND date(t.deadline)<date('now')
+                        AND t.status IN ('available','in_progress','revision')""").fetchall()
+                    for row in rows:
+                        cur = conn.execute("""UPDATE tasks SET status='not_completed',updated_at=CURRENT_TIMESTAMP
+                            WHERE id=? AND status IN ('available','in_progress','revision')""", (row["id"],))
+                        if not cur.rowcount:
+                            continue
                         if row["room_id"] is not None:
                             release_task(conn, row["room_id"], row["id"], None, "released")
                         conn.execute("INSERT INTO audit(actor_id,action,object_type,object_id,details) VALUES(NULL,?,?,?,?)",
-                            ("deadline_expired","task",row["id"],"Срок выполнения истёк"))
-                        await notify_telegram(row["creator_chat"],f"⌛ Срок задачи «{row['title']}» истёк. Статус: не выполнена.")
-                        if row["assignee_chat"]:
-                            await notify_telegram(row["assignee_chat"],f"⌛ Срок задачи «{row['title']}» истёк. Статус: не выполнена.")
-                        await notify_room(row["room_id"], f"⌛ Срок задачи «{row['title']}» истёк. Статус: не выполнена.")
+                            ("deadline_expired", "task", row["id"], "Срок выполнения истёк"))
+                        notifications.append(dict(row))
+            finally:
+                # sqlite3's connection context manager commits/rolls back; it does not close.
+                conn.close()
+
+            # Never keep a SQLite connection/transaction open while waiting on Telegram.
+            for row in notifications:
+                message = f"⌛ Срок задачи «{row['title']}» истёк. Статус: не выполнена."
+                await notify_telegram(row["creator_chat"], message)
+                if row["assignee_chat"]:
+                    await notify_telegram(row["assignee_chat"], message)
+                await notify_room(row["room_id"], message)
         except Exception:
             log.exception("TASK_DEADLINE_SWEEP_FAILED")
         await asyncio.sleep(60)
@@ -284,17 +294,6 @@ class StageIn(BaseModel):
 class TaskIn(BaseModel):
     task_mode: str = Field(default="online", pattern="^(online|irl)$")
     city: str = Field(default="", max_length=120)
-    pickup_address: str = Field(default="", max_length=500)
-    delivery_address: str = Field(default="", max_length=500)
-    pickup_lat: float | None = Field(default=None, ge=-90, le=90)
-    pickup_lon: float | None = Field(default=None, ge=-180, le=180)
-    delivery_lat: float | None = Field(default=None, ge=-90, le=90)
-    delivery_lon: float | None = Field(default=None, ge=-180, le=180)
-    parcel_weight_kg: float | None = Field(default=None, gt=0, le=200)
-    parcel_length_cm: float | None = Field(default=None, gt=0, le=500)
-    parcel_width_cm: float | None = Field(default=None, gt=0, le=500)
-    parcel_height_cm: float | None = Field(default=None, gt=0, le=500)
-    parcel_count: int = Field(default=1, ge=1, le=50)
     title: str = Field(min_length=2, max_length=120)
     description: str = Field(default="", max_length=10000)
     category: str = Field(default="Другое", min_length=1, max_length=120)
@@ -315,8 +314,6 @@ class TaskIn(BaseModel):
     def validate_pricing(self):
         if self.task_mode == "irl" and not self.city.strip():
             raise ValueError("Для задания IRL укажи город")
-        if self.task_mode == "online" and any((self.pickup_address, self.delivery_address)):
-            raise ValueError("Адреса доставки доступны только для IRL-заданий")
         if self.pricing_model not in {"fixed", "normative"}:
             raise ValueError("Модель оплаты: fixed или normative")
         if self.difficulty not in DIFFICULTY_FACTORS:
@@ -362,25 +359,10 @@ class OnboardingUpdateIn(BaseModel):
     skipped: bool | None = None
 
 
-class DeliveryQuoteIn(BaseModel):
-    start_lat: float = Field(ge=-90, le=90)
-    start_lon: float = Field(ge=-180, le=180)
-
-
 class TaskAttachmentIn(BaseModel):
     filename: str = Field(min_length=1, max_length=180)
     mime_type: str = Field(pattern="^(image/jpeg|image/png|image/webp)$")
     data_base64: str = Field(min_length=1, max_length=14_000_000)
-
-
-class CourierProfileIn(BaseModel):
-    city: str = Field(min_length=2, max_length=120)
-    transport: str = Field(default="walk", pattern="^(walk|bicycle|car|motorcycle)$")
-    max_weight_kg: float = Field(default=5, gt=0, le=200)
-    max_length_cm: float = Field(default=40, gt=0, le=500)
-    max_width_cm: float = Field(default=30, gt=0, le=500)
-    max_height_cm: float = Field(default=30, gt=0, le=500)
-    max_items: int = Field(default=1, ge=1, le=50)
 
 
 class MarketResponseIn(BaseModel):
@@ -446,10 +428,30 @@ class ModerationIn(BaseModel):
 
 def ensure_rooms_schema(conn):
     required = {"rooms", "room_members", "room_payout_settings", "room_invites"}
+    # Only inspect the small set of schema objects needed for the readiness
+    # decision instead of materializing every table name on every room request.
+    schema_names = required | {"schema_migrations"}
+    placeholders = ",".join("?" for _ in schema_names)
     found = {row["name"] for row in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'"
+        f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})",
+        tuple(schema_names),
     )}
+    from scripts.migrate_to_rooms import create_schema, SCHEMA_VERSION
+
     if required.issubset(found):
+        # Table presence alone is not proof that the room migration completed.
+        # Refuse to serve APIs against a partially-created or unversioned schema.
+        if "schema_migrations" not in found:
+            raise HTTPException(503, "Схема комнат не подтверждена. Нужна проверенная миграция.")
+        version = conn.execute(
+            "SELECT MAX(version) FROM schema_migrations"
+        ).fetchone()[0]
+        if version != SCHEMA_VERSION:
+            raise HTTPException(
+                503,
+                f"Версия схемы комнат {version!r}, ожидается {SCHEMA_VERSION}. "
+                "Нужна проверенная миграция.",
+            )
         return
 
     # A genuinely fresh installation can bootstrap the room schema in place.
@@ -459,7 +461,6 @@ def ensure_rooms_schema(conn):
     for table in legacy_tables:
         if conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]:
             raise HTTPException(503, "Обнаружены старые данные. Для них нужна отдельная проверенная миграция.")
-    from scripts.migrate_to_rooms import create_schema, SCHEMA_VERSION
     create_schema(conn)
     conn.execute(
         "INSERT OR IGNORE INTO schema_migrations(version,name) VALUES(?,?)",
@@ -555,9 +556,11 @@ def room_tasks(room_id: int, status: str = "available",
             room_error(error)
         if status == "mine":
             rows = conn.execute(
-                """SELECT * FROM tasks WHERE room_id=? AND
-                   (created_by=? OR assignee_id=?) ORDER BY id DESC""",
-                (room_id, account["id"], account["id"]),
+                """SELECT * FROM tasks WHERE room_id=? AND created_by=?
+                   UNION
+                   SELECT * FROM tasks WHERE room_id=? AND assignee_id=?
+                   ORDER BY id DESC""",
+                (room_id, account["id"], room_id, account["id"]),
             ).fetchall()
         elif status == "available":
             rows = conn.execute(
@@ -591,16 +594,20 @@ def room_projects(room_id: int,
         except RoomError as error:
             room_error(error)
         rows = conn.execute(
-            """SELECT p.*,
-                      COALESCE((SELECT SUM(s.budget_kop) FROM stages s
-                                WHERE s.project_id=p.id AND s.room_id=p.room_id),0) stages_budget_kop,
+            """WITH stage_budgets AS (
+                   SELECT room_id,project_id,SUM(budget_kop) stages_budget_kop
+                   FROM stages WHERE room_id=? GROUP BY room_id,project_id
+               )
+               SELECT p.*,
+                      COALESCE(sb.stages_budget_kop,0) stages_budget_kop,
                       p.budget_reserved_kop direct_reserved_kop,
                       p.budget_spent_kop direct_spent_kop,
-                      MAX(0,p.budget_kop-COALESCE((SELECT SUM(s.budget_kop) FROM stages s
-                                WHERE s.project_id=p.id AND s.room_id=p.room_id),0)
-                                -p.budget_reserved_kop-p.budget_spent_kop) direct_available_kop
-               FROM projects p WHERE p.room_id=? ORDER BY p.id DESC""",
-            (room_id,),
+                      MAX(0,p.budget_kop-COALESCE(sb.stages_budget_kop,0)
+                          -p.budget_reserved_kop-p.budget_spent_kop) direct_available_kop
+               FROM projects p
+               LEFT JOIN stage_budgets sb ON sb.room_id=p.room_id AND sb.project_id=p.id
+               WHERE p.room_id=? ORDER BY p.id DESC""",
+            (room_id, room_id),
         ).fetchall()
         return [dict(row) for row in rows]
 
@@ -698,18 +705,34 @@ def room_team(room_id: int,
         except RoomError as error:
             room_error(error)
         rows = conn.execute(
-            """SELECT u.id,u.telegram_id,u.username,u.first_name,u.photo_url,
+            """WITH task_participants AS (
+                   SELECT room_id,assignee_id user_id,status FROM tasks
+                   WHERE room_id=? AND assignee_id IS NOT NULL
+                   UNION
+                   SELECT room_id,created_by user_id,status FROM tasks
+                   WHERE room_id=? AND created_by IS NOT NULL
+               ),
+               task_activity AS (
+                   SELECT room_id,user_id,
+                          SUM(CASE WHEN status='in_progress' THEN 1 ELSE 0 END) active_tasks,
+                          SUM(CASE WHEN status='submitted' THEN 1 ELSE 0 END) submitted_tasks
+                   FROM task_participants GROUP BY room_id,user_id
+               ),
+               room_earnings AS (
+                   SELECT room_id,user_id,SUM(amount_kop) earned_kop
+                   FROM ledger WHERE room_id=? GROUP BY room_id,user_id
+               )
+               SELECT u.id,u.telegram_id,u.username,u.first_name,u.photo_url,
                       rm.room_role,rm.work_mode,
-                      COUNT(CASE WHEN t.status='in_progress' THEN 1 END) active_tasks,
-                      COUNT(CASE WHEN t.status='submitted' THEN 1 END) submitted_tasks,
-                      COALESCE((SELECT SUM(l.amount_kop) FROM ledger l
-                                WHERE l.user_id=u.id AND l.room_id=rm.room_id),0) earned_kop
+                      COALESCE(ta.active_tasks,0) active_tasks,
+                      COALESCE(ta.submitted_tasks,0) submitted_tasks,
+                      COALESCE(re.earned_kop,0) earned_kop
                FROM room_members rm JOIN users u ON u.id=rm.user_id
-               LEFT JOIN tasks t ON t.room_id=rm.room_id AND
-                    (t.assignee_id=u.id OR t.created_by=u.id)
+               LEFT JOIN task_activity ta ON ta.room_id=rm.room_id AND ta.user_id=u.id
+               LEFT JOIN room_earnings re ON re.room_id=rm.room_id AND re.user_id=u.id
                WHERE rm.room_id=? AND rm.left_at IS NULL
-               GROUP BY u.id,rm.room_id ORDER BY u.first_name,u.id""",
-            (room_id,),
+               ORDER BY u.first_name,u.id""",
+            (room_id, room_id, room_id, room_id),
         ).fetchall()
         return [dict(row) for row in rows]
 
@@ -821,12 +844,13 @@ async def create_room_task(room_id: int, data: TaskIn,
         cur = conn.execute(
             """INSERT INTO tasks(title,description,category,reward_kop,status,created_by,
                deadline,pricing_model,norm_minutes,difficulty,urgency,fixed_reward_kop,
-               budget_reserved_kop,moderation_status,criteria_frozen,room_id,project_id,stage_id)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               budget_reserved_kop,moderation_status,criteria_frozen,room_id,project_id,stage_id,
+               task_mode,city)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (data.title.strip(), data.description.strip(), data.category.strip(), reward,
              status, account["id"], data.deadline, data.pricing_model, data.norm_minutes,
              data.difficulty, data.urgency, reward, reserve, moderation, 1, room_id,
-             project_id, stage_id),
+             project_id, stage_id, data.task_mode, data.city.strip()),
         )
         for pos, item in enumerate(data.criteria):
             conn.execute(
@@ -1330,7 +1354,11 @@ def current_user(init_data: str):
             """INSERT INTO users(telegram_id, username, first_name, role, photo_url) VALUES(?,?,?,?,?)
             ON CONFLICT(telegram_id) DO UPDATE SET
                 username=excluded.username, first_name=excluded.first_name, role=excluded.role,
-                photo_url=COALESCE(excluded.photo_url, users.photo_url)""",
+                photo_url=COALESCE(excluded.photo_url, users.photo_url)
+            WHERE users.username IS NOT excluded.username
+               OR users.first_name IS NOT excluded.first_name
+               OR users.role IS NOT excluded.role
+               OR (excluded.photo_url IS NOT NULL AND users.photo_url IS NOT excluded.photo_url)""",
             (telegram_id, telegram_user.get("username"), telegram_user.get("first_name", ""), role, telegram_user.get("photo_url")),
         )
         return dict(conn.execute("SELECT * FROM users WHERE telegram_id=?", (telegram_id,)).fetchone())
@@ -1409,7 +1437,12 @@ def me(x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Dat
         if migrated:
             # Financial totals and task counts must always be requested with a room context.
             return {"user": account, "balance_kop": 0, "counts": {}}
-        balance = conn.execute("SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?", (account["id"],)).fetchone()["n"]
+        # This branch is used only before room migration, when all ledger
+        # entries belong to the legacy single workspace.
+        balance = conn.execute(
+            "SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?",
+            (account["id"],),
+        ).fetchone()["n"]
         counts = {r["status"]: r["n"] for r in conn.execute("SELECT status,COUNT(*) n FROM tasks WHERE room_id IS NULL AND assignee_id=? GROUP BY status", (account["id"],))}
     return {"user": account, "balance_kop": balance, "counts": counts}
 
@@ -1666,7 +1699,13 @@ def delete_market_subscription(category_id: int, x_telegram_init_data: str = Hea
 def market_profile(x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
     account = user(x_telegram_init_data)
     with connect() as conn:
-        balance = conn.execute("SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?", (account["id"],)).fetchone()["n"]
+        # The public marketplace profile must not expose earnings from private rooms.
+        ledger_columns = {row["name"] for row in conn.execute("PRAGMA table_info(ledger)")}
+        ledger_scope = " AND room_id IS NULL" if "room_id" in ledger_columns else ""
+        balance = conn.execute(
+            f"SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?{ledger_scope}",
+            (account["id"],),
+        ).fetchone()["n"]
         counts = {r["status"]: r["n"] for r in conn.execute(
             "SELECT status,COUNT(*) n FROM tasks WHERE room_id IS NULL AND assignee_id=? GROUP BY status", (account["id"],)
         )}
@@ -1678,98 +1717,6 @@ def market_profile(x_telegram_init_data: str = Header(default="", alias="X-Teleg
             (account["id"], account["id"]),
         ).fetchall()
     return {"user": account, "balance_kop": balance, "counts": counts, "created_count": created, "rating_average": reputation["average"] or 0, "review_count": reputation["review_count"], "achievements": achievements, "tasks": [dict(r) for r in mine]}
-
-
-def _provider_json(url: str, user_agent: str = "TaskHub/1.0 (https://taskhub-production-87811e29.up.railway.app)"):
-    request = urllib.request.Request(url, headers={"User-Agent": user_agent})
-    try:
-        with urllib.request.urlopen(request, timeout=8) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except Exception as exc:
-        log.warning("Delivery provider request failed: %s", type(exc).__name__)
-        raise HTTPException(503, "Сервис маршрутов или погоды временно недоступен")
-
-
-def _geocode_delivery_address(city: str, address: str):
-    query = urllib.parse.urlencode({"q": f"{address}, {city}", "format": "jsonv2", "limit": 1})
-    rows = _provider_json("https://nominatim.openstreetmap.org/search?" + query)
-    if not rows:
-        raise HTTPException(422, f"Не удалось найти адрес: {address}")
-    return float(rows[0]["lon"]), float(rows[0]["lat"])
-
-
-def _delivery_weather(lat: float, lon: float, route_duration_seconds: float = 0):
-    query = urllib.parse.urlencode({
-        "latitude": lat, "longitude": lon,
-        "current": "temperature_2m",
-        "hourly": "temperature_2m,precipitation_probability,rain,snowfall,weather_code",
-        "forecast_days": 2, "timezone": "auto",
-    })
-    payload = _provider_json("https://api.open-meteo.com/v1/forecast?" + query)
-    hourly = payload.get("hourly") or {}
-    times = hourly.get("time") or []
-    if not times:
-        return "clear"
-    current = datetime.fromisoformat((payload.get("current") or {}).get("time", times[0]))
-    target = current + timedelta(seconds=max(0, route_duration_seconds) / 2)
-    index = min(range(len(times)), key=lambda i: abs((datetime.fromisoformat(times[i]) - target).total_seconds()))
-    code = int((hourly.get("weather_code") or [0])[index] or 0)
-    temp = float((hourly.get("temperature_2m") or [10])[index] or 10)
-    rain = float((hourly.get("rain") or [0])[index] or 0)
-    snow = float((hourly.get("snowfall") or [0])[index] or 0)
-    probability = int((hourly.get("precipitation_probability") or [0])[index] or 0)
-    if code in (56, 57, 66, 67):
-        return "ice"
-    if code in (71, 73, 75, 77, 85, 86) or snow > 0:
-        return "snow"
-    if code in (65, 82) or rain >= 7.5 or probability >= 80 and rain > 0:
-        return "heavy_rain"
-    if temp <= -15:
-        return "strong_frost"
-    if code in (51, 53, 55, 61, 63, 80, 81) or rain > 0:
-        return "rain"
-    return "clear"
-
-
-@app.post("/api/market/tasks/{task_id}/delivery-quote")
-def calculate_market_delivery_quote(task_id: int, data: DeliveryQuoteIn, x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
-    account = user(x_telegram_init_data)
-    with connect() as conn:
-        task = conn.execute("""SELECT t.*,r.executor_id FROM tasks t
-            LEFT JOIN responses r ON r.task_id=t.id AND r.status='accepted'
-            WHERE t.id=? AND t.room_id IS NULL""", (task_id,)).fetchone()
-        if not task or task["status"] not in ("open", "available", "in_progress"):
-            raise HTTPException(403, "Расчёт маршрута недоступен для этого задания")
-        if task["status"] == "in_progress" and int(task["executor_id"] or -1) != int(account["id"]):
-            raise HTTPException(403, "Пересчитать тариф может только выбранный исполнитель")
-        if task["task_mode"] != "irl" or not task["pickup_address"] or not task["delivery_address"]:
-            raise HTTPException(409, "Для доставки нужны адрес забора и адрес назначения")
-        if task["status"] == "in_progress" and task["delivery_courier_pay_kop"] is not None:
-            return {"distance_km": task["delivery_distance_km"], "weather": task["delivery_weather"],
-                    "weather_factor": task["delivery_weather_factor"], "courier_pay_rub": round(task["delivery_courier_pay_kop"] / 100),
-                    "locked": True}
-        city = task["city"]
-        pickup_lon, pickup_lat = _geocode_delivery_address(city, task["pickup_address"])
-        delivery_lon, delivery_lat = _geocode_delivery_address(city, task["delivery_address"])
-        coordinates = f"{data.start_lon},{data.start_lat};{pickup_lon},{pickup_lat};{delivery_lon},{delivery_lat}"
-        route = _provider_json("https://router.project-osrm.org/route/v1/driving/" + coordinates + "?overview=false&steps=false")
-        routes = route.get("routes") or []
-        if not routes:
-            raise HTTPException(422, "Не удалось построить автомобильный маршрут")
-        distance_km = float(routes[0]["distance"]) / 1000
-        weather = _delivery_weather((data.start_lat + pickup_lat + delivery_lat) / 3, (data.start_lon + pickup_lon + delivery_lon) / 3, float(routes[0].get('duration') or 0))
-        from .delivery_pricing import calculate_delivery_quote
-        quote = calculate_delivery_quote(distance_km, weather)
-        pay_kop = quote.total_rub * 100
-        if task["status"] == "in_progress":
-            conn.execute("""UPDATE tasks SET pickup_lat=?,pickup_lon=?,delivery_lat=?,delivery_lon=?,
-                delivery_distance_km=?,delivery_weather=?,delivery_weather_factor=?,delivery_courier_pay_kop=?,
-                updated_at=CURRENT_TIMESTAMP WHERE id=? AND delivery_courier_pay_kop IS NULL""",
-                (pickup_lat, pickup_lon, delivery_lat, delivery_lon, quote.distance_km, weather,
-                 quote.weather_factor, pay_kop, task_id))
-        return {"distance_km": quote.distance_km, "weather": weather, "weather_factor": quote.weather_factor,
-                "base_rub": quote.base_rub, "distance_rub": quote.distance_rub,
-                "courier_pay_rub": quote.total_rub, "locked": task["status"] == "in_progress"}
 
 
 @app.post("/api/market/tasks/{task_id}/attachments")
@@ -1845,37 +1792,22 @@ def get_market_task_attachment(task_id: int, attachment_id: int, x_telegram_init
         return FileResponse(path, media_type=row["mime_type"], filename=path.name)
 
 
-@app.get("/api/market/courier-profile")
-def get_courier_profile(x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
-    account = user(x_telegram_init_data)
-    with connect() as conn:
-        row = conn.execute("SELECT * FROM courier_profiles WHERE user_id=?", (account["id"],)).fetchone()
-    return dict(row) if row else None
-
-
-@app.put("/api/market/courier-profile")
-def save_courier_profile(data: CourierProfileIn, x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
-    account = user(x_telegram_init_data)
-    with connect() as conn:
-        conn.execute("""INSERT INTO courier_profiles(
-            user_id,city,transport,max_weight_kg,max_length_cm,max_width_cm,max_height_cm,max_items)
-            VALUES(?,?,?,?,?,?,?,?)
-            ON CONFLICT(user_id) DO UPDATE SET city=excluded.city,transport=excluded.transport,
-            max_weight_kg=excluded.max_weight_kg,max_length_cm=excluded.max_length_cm,
-            max_width_cm=excluded.max_width_cm,max_height_cm=excluded.max_height_cm,
-            max_items=excluded.max_items,updated_at=CURRENT_TIMESTAMP""",
-            (account["id"],data.city.strip(),data.transport,data.max_weight_kg,
-             data.max_length_cm,data.max_width_cm,data.max_height_cm,data.max_items))
-        return dict(conn.execute("SELECT * FROM courier_profiles WHERE user_id=?", (account["id"],)).fetchone())
-
-
 @app.get("/api/market/ledger")
 def market_ledger(x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
     account = user(x_telegram_init_data)
     with connect() as conn:
-        balance = conn.execute("SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?", (account["id"],)).fetchone()["n"]
+        # Keep the public profile and ledger isolated from room finances when
+        # the room schema is installed; retain compatibility with pre-room DBs.
+        ledger_columns = {row["name"] for row in conn.execute("PRAGMA table_info(ledger)")}
+        ledger_scope = " AND l.room_id IS NULL" if "room_id" in ledger_columns else ""
+        balance_scope = " AND room_id IS NULL" if "room_id" in ledger_columns else ""
+        balance = conn.execute(
+            f"SELECT COALESCE(SUM(amount_kop),0) n FROM ledger WHERE user_id=?{balance_scope}",
+            (account["id"],),
+        ).fetchone()["n"]
         rows = conn.execute(
-            "SELECT l.*,t.title FROM ledger l LEFT JOIN tasks t ON t.id=l.task_id WHERE l.user_id=? ORDER BY l.id DESC",
+            f"""SELECT l.*,t.title FROM ledger l LEFT JOIN tasks t ON t.id=l.task_id
+                WHERE l.user_id=?{ledger_scope} ORDER BY l.id DESC""",
             (account["id"],),
         ).fetchall()
     return {"balance_kop": balance, "entries": [dict(r) for r in rows]}
@@ -1931,16 +1863,12 @@ async def create_market_task(data: TaskIn, x_telegram_init_data: str = Header(de
         cur = conn.execute(
             """INSERT INTO tasks(title,description,category,category_id,reward_kop,created_by,author_id,deadline,
                pricing_model,norm_minutes,difficulty,urgency,fixed_reward_kop,budget_reserved_kop,
-               status,moderation_status,room_id,task_mode,city,pickup_address,delivery_address,
-               pickup_lat,pickup_lon,delivery_lat,delivery_lon,parcel_weight_kg,parcel_length_cm,
-               parcel_width_cm,parcel_height_cm,parcel_count)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               status,moderation_status,room_id,task_mode,city)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)""",
             (data.title.strip(), data.description.strip(), category_label, category_id, reward,
              account["id"], account["id"], data.deadline, data.pricing_model, data.norm_minutes,
              data.difficulty, data.urgency, reward, 0, "open", "approved", data.task_mode,
-             data.city.strip(), data.pickup_address.strip(), data.delivery_address.strip(),
-             data.pickup_lat, data.pickup_lon, data.delivery_lat, data.delivery_lon,
-             data.parcel_weight_kg, data.parcel_length_cm, data.parcel_width_cm, data.parcel_height_cm, data.parcel_count),
+             data.city.strip()),
         )
         task_id = cur.lastrowid
         conn.execute("INSERT OR IGNORE INTO achievements(user_id,code) VALUES(?,'first_task')",(account["id"],))
@@ -1998,14 +1926,7 @@ async def update_market_task(task_id: int, data: MarketTaskUpdate, x_telegram_in
                 "urgency":task["urgency"] if active_deal else data.urgency,
                 "fixed_reward_kop":task["fixed_reward_kop"] if active_deal else reward,
                 "task_mode":task["task_mode"] if active_deal else data.task_mode,
-                "city":task["city"] if active_deal else data.city.strip(),
-                "pickup_address":task["pickup_address"] if active_deal else data.pickup_address.strip(),
-                "delivery_address":task["delivery_address"] if active_deal else data.delivery_address.strip(),
-                "parcel_weight_kg":task["parcel_weight_kg"] if active_deal else data.parcel_weight_kg,
-                "parcel_length_cm":task["parcel_length_cm"] if active_deal else data.parcel_length_cm,
-                "parcel_width_cm":task["parcel_width_cm"] if active_deal else data.parcel_width_cm,
-                "parcel_height_cm":task["parcel_height_cm"] if active_deal else data.parcel_height_cm,
-                "parcel_count":task["parcel_count"] if active_deal else data.parcel_count}
+                "city":task["city"] if active_deal else data.city.strip()}
         for field,new_value in values.items():
             old_value=task[field]
             if str(old_value or "")!=str(new_value or ""):
@@ -2013,13 +1934,11 @@ async def update_market_task(task_id: int, data: MarketTaskUpdate, x_telegram_in
                              (task_id,account["id"],field,str(old_value) if old_value is not None else None,str(new_value) if new_value is not None else None))
         conn.execute("""UPDATE tasks SET title=?,description=?,category=?,category_id=?,reward_kop=?,deadline=?,
             pricing_model=?,norm_minutes=?,difficulty=?,urgency=?,fixed_reward_kop=?,task_mode=?,city=?,
-            pickup_address=?,delivery_address=?,parcel_weight_kg=?,parcel_length_cm=?,parcel_width_cm=?,
-            parcel_height_cm=?,parcel_count=?,updated_at=CURRENT_TIMESTAMP
+            updated_at=CURRENT_TIMESTAMP
             WHERE id=? AND created_by=? AND room_id IS NULL""",
             (values["title"],values["description"],values["category"],values["category_id"],values["reward_kop"],values["deadline"],
              values["pricing_model"],values["norm_minutes"],values["difficulty"],values["urgency"],
-             values["fixed_reward_kop"],values["task_mode"],values["city"],values["pickup_address"],values["delivery_address"],
-             values["parcel_weight_kg"],values["parcel_length_cm"],values["parcel_width_cm"],values["parcel_height_cm"],values["parcel_count"],task_id,account["id"]))
+             values["fixed_reward_kop"],values["task_mode"],values["city"],task_id,account["id"]))
         if active_deal:
             notify_executor=task["executor_telegram_id"]
         conn.execute("INSERT INTO audit(actor_id,action,object_type,object_id,details) VALUES(?,?,?,?,?)",

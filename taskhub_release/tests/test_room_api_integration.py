@@ -7,6 +7,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from app import db, main, room_task_actions
+from app.auth import create_taskhub_session
 import importlib.util
 
 MIGRATION_PATH = Path(__file__).resolve().parents[1] / "scripts" / "migrate_to_rooms.py"
@@ -50,6 +51,58 @@ class RoomApiIntegrationTests(unittest.TestCase):
     def headers(self, token):
         return {"X-Telegram-Init-Data": token}
 
+    def test_telegram_auth_skips_unchanged_user_update(self):
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO users(telegram_id,username,first_name,role) VALUES(404,'auth-user','Auth','helper')"
+            )
+            conn.execute("CREATE TABLE user_update_probe(count INTEGER NOT NULL)")
+            conn.execute(
+                """CREATE TRIGGER record_user_update AFTER UPDATE ON users
+                   BEGIN INSERT INTO user_update_probe(count) VALUES(1); END"""
+            )
+
+        telegram_user = {"id": 404, "username": "auth-user", "first_name": "Auth"}
+        with patch.object(main, "verify_telegram_init_data", return_value=telegram_user):
+            with patch.dict("os.environ", {
+                "BOT_TOKEN": "test-token",
+                "ADMIN_TELEGRAM_IDS": "",
+                "MODERATOR_TELEGRAM_IDS": "",
+                "DEV_MODE": "false",
+            }):
+                account = main.current_user("valid-telegram-init-data")
+
+        self.assertEqual(account["telegram_id"], 404)
+        with db.connect() as conn:
+            updates = conn.execute("SELECT COUNT(*) FROM user_update_probe").fetchone()[0]
+        self.assertEqual(updates, 0)
+
+    def test_room_action_auth_skips_unchanged_user_update(self):
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO users(telegram_id,username,first_name,role) VALUES(405,'room-user','Room','helper')"
+            )
+            conn.execute("CREATE TABLE room_user_update_probe(count INTEGER NOT NULL)")
+            conn.execute(
+                """CREATE TRIGGER record_room_user_update AFTER UPDATE ON users
+                   BEGIN INSERT INTO room_user_update_probe(count) VALUES(1); END"""
+            )
+
+        telegram_user = {"id": 405, "username": "room-user", "first_name": "Room"}
+        with patch.object(room_task_actions, "verify_telegram_init_data", return_value=telegram_user):
+            with patch.dict("os.environ", {
+                "BOT_TOKEN": "test-token",
+                "ADMIN_TELEGRAM_IDS": "",
+                "MODERATOR_TELEGRAM_IDS": "",
+                "DEV_MODE": "false",
+            }):
+                account = room_task_actions._account("valid-telegram-init-data")
+
+        self.assertEqual(account["telegram_id"], 405)
+        with db.connect() as conn:
+            updates = conn.execute("SELECT COUNT(*) FROM room_user_update_probe").fetchone()[0]
+        self.assertEqual(updates, 0)
+
     def test_global_categories_api_survives_room_migration(self):
         # The marketplace category tree is account-global, not room-scoped.
         # It must remain available after the legacy room migration creates
@@ -57,6 +110,165 @@ class RoomApiIntegrationTests(unittest.TestCase):
         response = self.client.get("/api/categories", headers=self.headers("owner-token"))
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIsInstance(response.json(), list)
+
+    def test_room_api_rejects_unversioned_room_schema(self):
+        # Existing table names must not let an incomplete migration pass as ready.
+        with db.connect() as conn:
+            conn.execute("DROP TABLE schema_migrations")
+        response = self.client.get("/api/rooms", headers=self.headers("owner-token"))
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertIn("Схема комнат не подтверждена", response.text)
+
+    def test_room_api_rejects_outdated_room_schema_version(self):
+        with db.connect() as conn:
+            conn.execute("UPDATE schema_migrations SET version=4")
+        response = self.client.get("/api/rooms", headers=self.headers("owner-token"))
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertIn("ожидается 5", response.text)
+
+    def test_deadline_sweep_query_uses_expression_index(self):
+        with db.connect() as conn:
+            plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT t.id,t.room_id,t.title,u.telegram_id assignee_chat,c.telegram_id creator_chat
+                   FROM tasks t LEFT JOIN users u ON u.id=t.assignee_id
+                   LEFT JOIN users c ON c.id=t.created_by
+                   WHERE t.deadline IS NOT NULL AND date(t.deadline)<date('now')
+                   AND t.status IN ('available','in_progress','revision')"""
+            ).fetchall()
+        details = " ".join(row["detail"] for row in plan)
+        self.assertIn("idx_tasks_deadline_status", details)
+
+    def test_work_mode_task_lookups_use_composite_indexes(self):
+        with db.connect() as conn:
+            assignee_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT id FROM tasks
+                       WHERE room_id=? AND assignee_id=? AND status IN ('in_progress','revision')
+                       LIMIT 1""",
+                    (1, 2),
+                ).fetchall()
+            )
+            creator_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT id FROM tasks
+                       WHERE room_id=? AND created_by=? AND status IN ('submitted','revision')
+                       LIMIT 1""",
+                    (1, 2),
+                ).fetchall()
+            )
+        self.assertIn("idx_tasks_room_assignee_status", assignee_plan)
+        self.assertIn("idx_tasks_room_creator_status", creator_plan)
+
+    def test_room_moderation_queue_uses_composite_index(self):
+        with db.connect() as conn:
+            plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT t.*,u.first_name creator_name,u.username creator_username
+                   FROM tasks t LEFT JOIN users u ON u.id=t.created_by
+                   WHERE t.room_id=? AND t.status='pending'
+                     AND t.moderation_status='pending' ORDER BY t.created_at,t.id""",
+                (1,),
+            ).fetchall()
+        details = " ".join(row["detail"] for row in plan)
+        self.assertIn("idx_tasks_room_moderation_queue", details)
+
+    def test_legacy_ledger_and_task_criteria_queries_use_indexes(self):
+        with db.connect() as conn:
+            ledger_plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT l.*,t.title FROM ledger l
+                   LEFT JOIN tasks t ON t.id=l.task_id
+                   WHERE l.user_id=? ORDER BY l.id DESC""",
+                (1,),
+            ).fetchall()
+            criteria_plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT * FROM task_criteria
+                   WHERE task_id=? ORDER BY position,id""",
+                (1,),
+            ).fetchall()
+        ledger_details = " ".join(row["detail"] for row in ledger_plan)
+        criteria_details = " ".join(row["detail"] for row in criteria_plan)
+        self.assertIn("idx_ledger_user_id", ledger_details)
+        self.assertIn("idx_task_criteria_task_position", criteria_details)
+
+    def test_global_moderation_queue_uses_composite_index(self):
+        with db.connect() as conn:
+            plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT t.*,u.first_name creator_name,u.username creator_username
+                   FROM tasks t LEFT JOIN users u ON u.id=t.created_by
+                   WHERE t.moderation_status='pending' ORDER BY t.created_at""",
+            ).fetchall()
+        details = " ".join(row["detail"] for row in plan)
+        self.assertIn("idx_tasks_moderation_queue", details)
+
+    def test_chat_history_and_unread_queries_use_composite_indexes(self):
+        with db.connect() as conn:
+            history_plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT m.*,u.first_name sender_name
+                   FROM messages m JOIN users u ON u.id=m.sender_id
+                   WHERE m.chat_id=? AND m.id>?
+                     AND (m.hidden_for_user_id IS NULL OR m.hidden_for_user_id<>?)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM message_hides h
+                         WHERE h.message_id=m.id AND h.user_id=?
+                     )
+                   ORDER BY m.id LIMIT 100""",
+                (1, 0, 1, 1),
+            ).fetchall()
+            unread_plan = conn.execute(
+                """EXPLAIN QUERY PLAN UPDATE messages SET read_at=CURRENT_TIMESTAMP
+                   WHERE chat_id=? AND sender_id<>? AND read_at IS NULL""",
+                (1, 1),
+            ).fetchall()
+        history_details = " ".join(row["detail"] for row in history_plan)
+        unread_details = " ".join(row["detail"] for row in unread_plan)
+        self.assertIn("idx_messages_chat_id", history_details)
+        self.assertIn("idx_messages_unread_chat_sender", unread_details)
+
+    def test_task_attachment_listing_uses_composite_index(self):
+        with db.connect() as conn:
+            plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT id,mime_type,file_size
+                   FROM task_attachments WHERE task_id=? ORDER BY id""",
+                (1,),
+            ).fetchall()
+        details = " ".join(row["detail"] for row in plan)
+        self.assertIn("idx_task_attachments_task_id", details)
+
+    def test_room_invite_listing_uses_composite_index(self):
+        with db.connect() as conn:
+            plan = conn.execute(
+                """EXPLAIN QUERY PLAN SELECT id,expires_at,max_uses,uses_count,revoked_at,created_at
+                   FROM room_invites WHERE room_id=? ORDER BY id DESC LIMIT 30""",
+                (1,),
+            ).fetchall()
+        details = " ".join(row["detail"] for row in plan)
+        self.assertIn("idx_room_invites_room_id_id", details)
+
+    def test_room_project_stage_and_ledger_queries_use_room_indexes(self):
+        with db.connect() as conn:
+            project_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT * FROM projects
+                       WHERE room_id=? ORDER BY id DESC""",
+                    (1,),
+                ).fetchall()
+            )
+            stage_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT * FROM stages
+                       WHERE project_id=? AND room_id=? ORDER BY position,id""",
+                    (1, 1),
+                ).fetchall()
+            )
+            ledger_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT * FROM ledger
+                       WHERE room_id=? AND user_id=? ORDER BY id DESC""",
+                    (1, 2),
+                ).fetchall()
+            )
+        self.assertIn("idx_projects_room", project_plan)
+        self.assertIn("idx_stages_room", stage_plan)
+        self.assertIn("idx_ledger_room_user", ledger_plan)
 
     def test_room_project_stage_task_acceptance_and_ledger(self):
         owner = self.headers("owner-token")
@@ -88,6 +300,12 @@ class RoomApiIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(stage.status_code, 200, stage.text)
         stage_id = stage.json()["id"]
+
+        project_list = self.client.get(f"/api/rooms/{room_id}/projects", headers=owner)
+        self.assertEqual(project_list.status_code, 200, project_list.text)
+        project_summary = next(row for row in project_list.json() if row["id"] == project_id)
+        self.assertEqual(project_summary["stages_budget_kop"], 6000)
+        self.assertEqual(project_summary["direct_available_kop"], 4000)
 
         task = self.client.post(
             f"/api/rooms/{room_id}/tasks", headers=owner,
@@ -254,6 +472,31 @@ class RoomApiIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(denied.status_code, 409)
 
+
+    def test_room_accepts_online_and_personal_tasks_without_delivery_fields(self):
+        owner = self.headers("owner-token")
+        room_id = self.client.get("/api/rooms", headers=owner).json()[0]["id"]
+        mode = self.client.put(
+            f"/api/rooms/{room_id}/mode", headers=owner, json={"mode": "customer"}
+        )
+        self.assertEqual(mode.status_code, 200, mode.text)
+        for task_mode, city in (("online", ""), ("irl", "Yekaterinburg")):
+            response = self.client.post(
+                f"/api/rooms/{room_id}/tasks",
+                headers=owner,
+                json={
+                    "title": f"{task_mode} room task",
+                    "reward_rub": 100,
+                    "pricing_model": "fixed",
+                    "task_mode": task_mode,
+                    "city": city,
+                },
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["task_mode"], task_mode)
+            self.assertEqual(response.json()["city"], city)
+            self.assertEqual(response.json()["pickup_address"], "")
+            self.assertEqual(response.json()["delivery_address"], "")
 
     def test_marketplace_and_onboarding_routes_survive_legacy_api_guard(self):
         owner = self.headers("owner-token")
@@ -468,6 +711,86 @@ class RoomApiIntegrationTests(unittest.TestCase):
 
 
 
+    def test_marketplace_finance_excludes_room_ledger_entries(self):
+        owner = self.headers("owner-token")
+        worker = self.headers("worker-token")
+        room_id = self.client.get("/api/rooms", headers=owner).json()[0]["id"]
+        worker_id = self.accounts["worker-token"]["id"]
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO ledger(user_id,task_id,room_id,amount_kop,kind,note) VALUES(?,NULL,?,?,?,?)",
+                (worker_id, room_id, 9900, "task_earning", "private room earning"),
+            )
+            conn.execute(
+                "INSERT INTO ledger(user_id,task_id,room_id,amount_kop,kind,note) VALUES(?,NULL,NULL,?,?,?)",
+                (worker_id, 2500, "market_earning", "public marketplace earning"),
+            )
+
+        profile = self.client.get("/api/market/profile", headers=worker).json()
+        finance = self.client.get("/api/market/ledger", headers=worker).json()
+        self.assertEqual(profile["balance_kop"], 2500)
+        self.assertEqual(finance["balance_kop"], 2500)
+        self.assertEqual(len(finance["entries"]), 1)
+        self.assertEqual(finance["entries"][0]["kind"], "market_earning")
+
+    def test_room_team_aggregates_task_activity_and_room_earnings(self):
+        owner = self.headers("owner-token")
+        room_id = self.client.post(
+            "/api/rooms", headers=owner, json={"name": "Team query test"}
+        ).json()["id"]
+        owner_id = self.accounts["owner-token"]["id"]
+        worker_id = self.accounts["worker-token"]["id"]
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO room_members(room_id,user_id,room_role,work_mode) VALUES(?,?,?,?)",
+                (room_id, worker_id, "member", "executor"),
+            )
+            # The first task has the same creator and assignee; it must count once.
+            conn.execute(
+                """INSERT INTO tasks(title,created_by,assignee_id,status,room_id)
+                   VALUES(?,?,?,?,?)""",
+                ("Owner active", owner_id, owner_id, "in_progress", room_id),
+            )
+            conn.execute(
+                """INSERT INTO tasks(title,created_by,assignee_id,status,room_id)
+                   VALUES(?,?,?,?,?)""",
+                ("Worker submitted", owner_id, worker_id, "submitted", room_id),
+            )
+            conn.execute(
+                "INSERT INTO ledger(user_id,room_id,amount_kop,kind) VALUES(?,?,?,?)",
+                (owner_id, room_id, 1200, "test_earning"),
+            )
+            conn.execute(
+                "INSERT INTO ledger(user_id,room_id,amount_kop,kind) VALUES(?,?,?,?)",
+                (worker_id, room_id, 500, "test_earning"),
+            )
+
+        response = self.client.get(f"/api/rooms/{room_id}/team", headers=owner)
+        self.assertEqual(response.status_code, 200, response.text)
+        members = {row["id"]: row for row in response.json()}
+        self.assertEqual(members[owner_id]["active_tasks"], 1)
+        self.assertEqual(members[owner_id]["submitted_tasks"], 1)
+        self.assertEqual(members[owner_id]["earned_kop"], 1200)
+        self.assertEqual(members[worker_id]["active_tasks"], 0)
+        self.assertEqual(members[worker_id]["submitted_tasks"], 1)
+        self.assertEqual(members[worker_id]["earned_kop"], 500)
+
+    def test_room_task_auth_preserves_moderator_role_on_fresh_init_data(self):
+        env = {
+            "BOT_TOKEN": "test-bot-token",
+            "DEV_MODE": "false",
+            "ADMIN_TELEGRAM_IDS": "",
+            "MODERATOR_TELEGRAM_IDS": "303",
+        }
+        with patch.object(room_task_actions, "getenv", side_effect=lambda key, default="": env.get(key, default)), \
+             patch.object(room_task_actions, "verify_telegram_init_data",
+                          return_value={"id": 303, "first_name": "Reviewer"}):
+            account = room_task_actions._account("valid-telegram-init-data")
+        self.assertEqual(account["role"], "moderator")
+        with db.connect() as conn:
+            row = conn.execute("SELECT role FROM users WHERE telegram_id=303").fetchone()
+        self.assertEqual(row["role"], "moderator")
+
     def test_executor_refusal_returns_task_without_releasing_budget(self):
         owner = self.headers("owner-token")
         worker = self.headers("worker-token")
@@ -489,10 +812,11 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.post(
             f"/api/rooms/{room_id}/tasks/{task_id}/claim", headers=worker
         ).status_code, 200)
-        with patch.object(room_task_actions, "_account",
-                          return_value=self.accounts["worker-token"]):
+        session = create_taskhub_session(202, "test-bot-token")
+        with patch.dict("os.environ", {"BOT_TOKEN": "test-bot-token", "DEV_MODE": "false"}):
             refused = self.client.post(
-                f"/api/rooms/{room_id}/tasks/{task_id}/refuse", headers=worker
+                f"/api/rooms/{room_id}/tasks/{task_id}/refuse",
+                headers=self.headers(session),
             )
         self.assertEqual(refused.status_code, 200, refused.text)
         with db.connect() as conn:
@@ -510,6 +834,76 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertEqual(tuple(task_row), ("available", None, 1000))
         self.assertEqual(room["budget_reserved_kop"], 1000)
         self.assertEqual(event["event_type"], "executor_refused")
+
+
+    def test_room_membership_queries_use_existing_indexes(self):
+        with db.connect() as conn:
+            membership_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT rm.*,r.name room_name,r.owner_id
+                       FROM room_members rm JOIN rooms r ON r.id=rm.room_id
+                       WHERE rm.room_id=? AND rm.user_id=? AND rm.left_at IS NULL
+                         AND r.archived_at IS NULL""",
+                    (1, 2),
+                ).fetchall()
+            )
+            user_rooms_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT r.id,r.name,r.owner_id,rm.room_role,
+                              rm.work_mode,rm.joined_at,r.payout_day,r.moderation_enabled
+                       FROM room_members rm JOIN rooms r ON r.id=rm.room_id
+                       WHERE rm.user_id=? AND rm.left_at IS NULL AND r.archived_at IS NULL
+                       ORDER BY CASE rm.room_role
+                           WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,r.id""",
+                    (2,),
+                ).fetchall()
+            )
+        self.assertIn("sqlite_autoindex_room_members_1", membership_plan)
+        self.assertIn("idx_room_members_user", user_rooms_plan)
+
+
+    def test_room_task_list_filters_use_composite_indexes(self):
+        with db.connect() as conn:
+            mine_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN
+                       SELECT * FROM tasks WHERE room_id=? AND created_by=?
+                       UNION
+                       SELECT * FROM tasks WHERE room_id=? AND assignee_id=?
+                       ORDER BY id DESC""",
+                    (1, 2, 1, 2),
+                ).fetchall()
+            )
+            available_plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT * FROM tasks WHERE room_id=?
+                       AND status='available' AND moderation_status='approved'
+                       ORDER BY id DESC""",
+                    (1,),
+                ).fetchall()
+            )
+        self.assertIn("idx_tasks_room_creator_id", mine_plan)
+        self.assertIn("idx_tasks_room_assignee_id", mine_plan)
+        self.assertIn("idx_tasks_room_status", available_plan)
+
+
+    def test_room_review_queue_uses_task_and_submission_indexes(self):
+        with db.connect() as conn:
+            plan = " ".join(
+                row["detail"] for row in conn.execute(
+                    """EXPLAIN QUERY PLAN SELECT t.*,u.first_name assignee_name,
+                              s.id submission_id,s.body submission,s.created_at submitted_at
+                       FROM tasks t JOIN users u ON u.id=t.assignee_id
+                       LEFT JOIN submissions s ON s.id=(
+                           SELECT MAX(id) FROM submissions WHERE task_id=t.id
+                       )
+                       WHERE t.room_id=? AND t.created_by=? AND t.status='submitted'
+                       ORDER BY t.id""",
+                    (1, 2),
+                ).fetchall()
+            )
+        self.assertIn("idx_tasks_room_creator_status", plan)
+        self.assertIn("idx_submissions_task", plan)
 
 
 

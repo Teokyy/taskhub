@@ -53,6 +53,17 @@ class MarketplaceMvpTests(unittest.TestCase):
         self.assertIn("rating_average", payload)
         self.assertIn("achievements", payload)
 
+    def test_legacy_me_endpoint_keeps_working_before_room_migration(self):
+        executor_id = self.accounts["executor"]["id"]
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO ledger(user_id,amount_kop,kind,note) VALUES(?,?,?,?)",
+                (executor_id, 4200, "task_earning", "legacy earning"),
+            )
+        response = self.client.get("/api/me", headers=self.headers("executor"))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["balance_kop"], 4200)
+
     def test_session_endpoint_issues_signed_session_after_authentication(self):
         with patch.dict("os.environ", {"BOT_TOKEN": "123456:TEST_TOKEN"}):
             response = self.client.post("/api/session", headers=self.headers("customer"))
@@ -84,6 +95,57 @@ class MarketplaceMvpTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["id"]
+
+    def test_marketplace_accepts_online_and_personal_tasks_without_delivery_fields(self):
+        for task_mode, city in (("online", ""), ("irl", "Yekaterinburg")):
+            response = self.client.post(
+                "/api/market/tasks",
+                headers=self.headers("customer"),
+                json={
+                    "title": f"{task_mode} task",
+                    "description": "Task mode regression test",
+                    "category": "Маркетинг / SMM",
+                    "category_id": self.client.get("/api/categories", headers=self.headers("customer")).json()[0]["children"][0]["id"],
+                    "reward_rub": 100,
+                    "pricing_model": "fixed",
+                    "task_mode": task_mode,
+                    "city": city,
+                },
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["task_mode"], task_mode)
+            self.assertEqual(response.json()["city"], city)
+            self.assertEqual(response.json()["pickup_address"], "")
+            self.assertEqual(response.json()["delivery_address"], "")
+
+    def test_personal_task_edit_preserves_mode_and_city(self):
+        tree = self.client.get("/api/categories", headers=self.headers("customer")).json()
+        category_id = tree[0]["children"][0]["id"]
+        payload = {
+            "title": "Personal task",
+            "description": "Initial description",
+            "category": "Маркетинг / SMM",
+            "category_id": category_id,
+            "reward_rub": 100,
+            "pricing_model": "fixed",
+            "task_mode": "irl",
+            "city": "Yekaterinburg",
+        }
+        created = self.client.post(
+            "/api/market/tasks", headers=self.headers("customer"), json=payload
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        payload["description"] = "Updated description"
+        updated = self.client.put(
+            f"/api/market/tasks/{created.json()['id']}",
+            headers=self.headers("customer"),
+            json=payload,
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["task_mode"], "irl")
+        self.assertEqual(updated.json()["city"], "Yekaterinburg")
+        self.assertEqual(updated.json()["pickup_address"], "")
+        self.assertEqual(updated.json()["delivery_address"], "")
 
     def test_category_tree_is_seeded_as_two_levels(self):
         response = self.client.get("/api/categories", headers=self.headers("customer"))

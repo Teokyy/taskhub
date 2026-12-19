@@ -59,7 +59,6 @@ def connect():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 
@@ -72,6 +71,9 @@ def _add_column(conn, table, definition):
 
 def init_db():
     with connect() as conn:
+        # WAL is persistent database configuration: set it during initialization,
+        # not on every short-lived connection (which can contend for the write lock).
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS telegram_room_links(
@@ -335,7 +337,12 @@ def init_db():
                 channel TEXT NOT NULL DEFAULT 'telegram'
             );
             CREATE INDEX IF NOT EXISTS idx_responses_task_status ON responses(task_id,status,created_at);
+            CREATE INDEX IF NOT EXISTS idx_ledger_user_id ON ledger(user_id,id DESC);
+            CREATE INDEX IF NOT EXISTS idx_task_criteria_task_position ON task_criteria(task_id,position,id);
             CREATE INDEX IF NOT EXISTS idx_messages_chat_created ON messages(chat_id,created_at);
+            CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id,id);
+            CREATE INDEX IF NOT EXISTS idx_messages_unread_chat_sender
+                ON messages(chat_id,sender_id) WHERE read_at IS NULL;
             CREATE INDEX IF NOT EXISTS idx_subscriptions_category ON subscriptions(category_id);
             CREATE INDEX IF NOT EXISTS idx_category_requests_status_created ON category_requests(status,created_at);
             CREATE INDEX IF NOT EXISTS idx_task_history_task_changed ON task_history(task_id,changed_at);
@@ -371,6 +378,21 @@ def init_db():
         _add_column(conn, "tasks", "actual_payment_recorded_at TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_category_status_created ON tasks(category_id,status,created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_market_tasks_feed ON tasks(room_id,status,id DESC)")
+        # Room-scoped indexes are created only after the room migration adds room_id.
+        task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
+        if "room_id" in task_columns:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_assignee_status ON tasks(room_id,assignee_id,status)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_creator_status ON tasks(room_id,created_by,status)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_assignee_id ON tasks(room_id,assignee_id,id DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_creator_id ON tasks(room_id,created_by,id DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_room_moderation_queue ON tasks(room_id,status,moderation_status,created_at,id)")
+        room_invite_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_invites'"
+        ).fetchone()
+        if room_invite_table:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_room_invites_room_id_id ON room_invites(room_id,id DESC)"
+            )
 
         # Seed the two-level launch taxonomy idempotently.
         category_tree = {
@@ -453,6 +475,9 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id,stage_id,tour_id);
             CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+            CREATE INDEX IF NOT EXISTS idx_tasks_moderation_queue
+                ON tasks(moderation_status,created_at,id);
+            CREATE INDEX IF NOT EXISTS idx_tasks_deadline_status ON tasks(status,date(deadline)) WHERE deadline IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_submissions_task ON submissions(task_id,id);
             CREATE TABLE IF NOT EXISTS courier_profiles(
                 user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -474,6 +499,8 @@ def init_db():
                 file_size INTEGER NOT NULL CHECK(file_size BETWEEN 1 AND 10485760),
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE INDEX IF NOT EXISTS idx_task_attachments_task_id
+                ON task_attachments(task_id,id);
             CREATE INDEX IF NOT EXISTS idx_tasks_irl_city ON tasks(task_mode,city,status);
             CREATE INDEX IF NOT EXISTS idx_courier_profiles_city ON courier_profiles(city);
             CREATE INDEX IF NOT EXISTS idx_disputes_status ON disputes(status);
