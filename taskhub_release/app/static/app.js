@@ -256,9 +256,10 @@ function bindTaskActions(){
  view.querySelectorAll('[data-review-assignment]').forEach(b=>b.onclick=async()=>{
   const decision=prompt('Решение: accept, revision или reject','accept')||'';if(!['accept','revision','reject'].includes(decision))return toast('Неизвестное решение');
   let comment='';if(decision!=='accept'){comment=prompt('Причина или что исправить')||'';if(!comment.trim())return}
+  let quality='good';if(decision==='accept'){quality=prompt('Качество: acceptable (90%), good (100%), excellent (110%), outstanding (120%)','good')||'good';if(!['acceptable','good','excellent','outstanding'].includes(quality))return toast('Неизвестная оценка качества')}
   let approved_quantity;
-  if(decision==='accept'&&b.dataset.unit==='1'){approved_quantity=Number(prompt('Сколько единиц принимаешь?','1'));if(!Number.isInteger(approved_quantity)||approved_quantity<0)return toast('Некорректное количество')}
-  try{await api('/tasks/'+b.dataset.taskId+'/assignments/'+b.dataset.reviewAssignment+'/review',{method:'POST',body:JSON.stringify({decision,comment,approved_quantity})});toast('Решение по сдаче сохранено');await showRoomTasks()}catch(e){toast(e.message)}
+  if(decision==='accept'&&b.dataset.unit==='1'){approved_quantity=Number(prompt('Сколько единиц принимаешь?','1'));if(!Number.isInteger(approved_quantity)||approved_quantity<=0)return toast('Некорректное количество')}
+  try{await api('/tasks/'+b.dataset.taskId+'/assignments/'+b.dataset.reviewAssignment+'/review',{method:'POST',body:JSON.stringify({decision,comment,quality,approved_quantity})});toast('Решение по сдаче сохранено');await showRoomTasks()}catch(e){toast(e.message)}
  });
  view.querySelectorAll('[data-assignment-payout]').forEach(b=>b.onclick=async()=>{
   const received=b.dataset.assignmentPayout==='yes';let comment='';
