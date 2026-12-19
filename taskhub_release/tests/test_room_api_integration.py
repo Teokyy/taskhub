@@ -27,7 +27,7 @@ class RoomApiIntegrationTests(unittest.TestCase):
             conn.executemany(
                 "INSERT INTO users(telegram_id,username,first_name,role) VALUES(?,?,?,?)",
                 [(101, "owner", "Owner", "admin"), (202, "worker", "Worker", "helper"),
-                 (303, "reviewer", "Reviewer", "helper")],
+                 (303, "reviewer", "Reviewer", "helper"), (404, "third", "Third", "helper")],
             )
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
@@ -38,6 +38,7 @@ class RoomApiIntegrationTests(unittest.TestCase):
                 "owner-token": dict(conn.execute("SELECT * FROM users WHERE telegram_id=101").fetchone()),
                 "worker-token": dict(conn.execute("SELECT * FROM users WHERE telegram_id=202").fetchone()),
                 "reviewer-token": dict(conn.execute("SELECT * FROM users WHERE telegram_id=303").fetchone()),
+                "third-token": dict(conn.execute("SELECT * FROM users WHERE telegram_id=404").fetchone()),
             }
         self.user_patch = patch.object(main, "user", side_effect=lambda token: self.accounts[token])
         self.user_patch.start()
@@ -655,6 +656,7 @@ class RoomApiIntegrationTests(unittest.TestCase):
         owner = self.headers("owner-token")
         worker = self.headers("worker-token")
         reviewer = self.headers("reviewer-token")
+        third = self.headers("third-token")
         room_id = self.client.get("/api/rooms", headers=owner).json()[0]["id"]
         for token, mode in (("owner-token", "customer"), ("worker-token", "executor"),
                             ("reviewer-token", "customer")):
@@ -966,7 +968,7 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.put(
             f"/api/rooms/{room_id}/mode", headers=owner, json={"mode": "customer"}
         ).status_code, 200)
-        for headers in (worker, reviewer):
+        for headers in (worker, reviewer, third):
             self.assertEqual(self.client.put(
                 f"/api/rooms/{room_id}/mode", headers=headers, json={"mode": "executor"}
             ).status_code, 200)
@@ -990,9 +992,9 @@ class RoomApiIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(claimed.status_code, 200, claimed.text)
         third_claim = self.client.post(
-            f"/api/rooms/{room_id}/tasks/{task_id}/claim", headers=owner
+            f"/api/rooms/{room_id}/tasks/{task_id}/claim", headers=third
         )
-        self.assertIn(third_claim.status_code, (403, 409))
+        self.assertEqual(third_claim.status_code, 409, third_claim.text)
 
         first_submit = self.client.post(
             f"/api/rooms/{room_id}/tasks/{task_id}/submit", headers=worker,
