@@ -212,7 +212,8 @@ function taskCard(t,adminView=false){
  const marketTask=t.room_id===null||t.room_id===undefined;
  const currentUserId=Number(me?.user?.id||0);
  const own=currentUserId>0&&Number(t.created_by)===currentUserId;
- const executor=currentUserId>0&&Number(t.assignee_id)===currentUserId;
+ const executor=currentUserId>0&&(Number(t.assignee_id)===currentUserId||(t.assignments||[]).some(a=>Number(a.executor_id)===currentUserId));
+ const myAssignment=(t.assignments||[]).find(a=>Number(a.executor_id)===currentUserId);
  let action='';
  if(marketTask&&['open','available'].includes(t.status)){
   if(!own)action='<button class="btn" data-market-response="'+t.id+'">Откликнуться</button>';
@@ -231,17 +232,18 @@ function taskCard(t,adminView=false){
  }
  if(marketTask&&t.status==='done'&&(own||executor))action='<button class="btn secondary" data-review-task="'+t.id+'">Оставить отзыв</button>';
  if(!marketTask&&t.status==='available'&&workMode()==='executor'&&!own)action='<button class="btn" data-claim="'+t.id+'">Взять задачу</button>';
- if(['in_progress','revision'].includes(t.status)&&executor&&!marketTask)action='<button class="btn" data-submit="'+t.id+'" data-market="0">Сдать работу</button>';
- if(!marketTask&&t.status==='accepted'&&executor&&t.payout_status==='pending')action='<button class="btn" data-payout-confirm="yes" data-id="'+t.id+'">Да, деньги получил</button><button class="btn danger" data-payout-confirm="no" data-id="'+t.id+'">Нет, не получил</button>';
+ if(!marketTask&&myAssignment&&['in_progress','revision'].includes(myAssignment.status))action='<button class="btn" data-submit="'+t.id+'" data-market="0" data-unit-label="'+esc(t.pricing_model==='unit'?(t.unit_label||'единиц'):'')+'">Сдать работу</button>';
+ if(!marketTask&&myAssignment?.payout_status==='pending')action+='<button class="btn" data-assignment-payout="yes" data-assignment-id="'+myAssignment.id+'">Да, деньги получил</button><button class="btn danger" data-assignment-payout="no" data-assignment-id="'+myAssignment.id+'">Нет, не получил</button>';
  const statuses={open:'Открыта',available:'Открыта',in_progress:'В работе',submitted:'На проверке',revision:'Нужна доработка',accepted:'Принята',done:'Завершена',disputed:'Спор',rejected:'Отклонена',cancelled:'Отменена',not_completed:'Не выполнена'};
  const payoutLabels={pending:'Ожидает подтверждения',received:'Получено',disputed:'Спор по выплате'};
- const detail='<div class="task-details" data-task-details style="display:none;border-top:1px solid var(--line);margin-top:12px;padding-top:12px"><p style="white-space:pre-wrap">'+esc(t.description||'Без дополнительного описания')+'</p><div class="muted">Создал: '+esc(t.creator_name||'Участник комнаты')+'</div><div class="muted">Исполнитель: '+esc(t.assignee_name||'Пока не назначен')+'</div><div class="muted">Вознаграждение: '+rub(t.reward_kop)+'</div>'+(t.payout_status?'<div class="muted">Выплата: '+esc(payoutLabels[t.payout_status]||t.payout_status)+'</div>':'')+(t.payout_comment?'<div class="muted">Комментарий к выплате: '+esc(t.payout_comment)+'</div>':'')+'<div class="muted">Создано: '+esc(t.created_at||'—')+'</div></div>';
+ const assignmentInfo=(t.assignments||[]).map(a=>'<div class="panel" style="padding:9px;margin:8px 0"><b>'+esc(a.executor_name||'Исполнитель')+'</b><div class="muted">Состояние: '+esc(a.status)+'</div>'+(t.pricing_model==='unit'?'<div class="muted">Сдал: '+Number(a.requested_quantity||0)+' '+esc(t.unit_label||'ед.')+' · принято: '+Number(a.approved_quantity||0)+'</div>':'')+(a.payout_status?'<div class="muted">Выплата: '+esc(payoutLabels[a.payout_status]||a.payout_status)+' · '+rub(a.payout_amount_kop)+'</div>':'')+'</div>').join('');
+ const detail='<div class="task-details" data-task-details style="display:none;border-top:1px solid var(--line);margin-top:12px;padding-top:12px"><p style="white-space:pre-wrap">'+esc(t.description||'Без дополнительного описания')+'</p><div class="muted">Создал: '+esc(t.creator_name||'Участник комнаты')+'</div><div class="muted">Вознаграждение за единицу: '+rub(t.pricing_model==='unit'?t.unit_rate_kop:t.reward_kop)+'</div>'+(t.task_budget_cap_kop!==null&&t.task_budget_cap_kop!==undefined?'<div class="muted">Лимит задания: '+rub(t.task_budget_cap_kop)+'</div>':'')+'<div class="muted">Исполнители ('+(t.assignments||[]).length+'/'+Number(t.max_executors||1)+'):</div>'+assignmentInfo+'<div class="muted">Создано: '+esc(t.created_at||'—')+'</div></div>';
  return '<article class="panel task" '+(!marketTask?'data-room-task-card="'+t.id+'"':'')+'><div class="task-top"><span class="pill">'+esc(t.category||'Другое')+'</span><span class="price">'+rub(t.reward_kop)+'</span></div><h3>'+esc(t.title)+'</h3><p>'+esc(t.description||'Без дополнительного описания')+'</p>'+(t.task_mode==='irl'?'<div class="muted" style="font-size:12px;margin:8px 0">📍 Лично / доставка · '+esc(t.city||'Город не указан')+' · '+Number(t.parcel_count||1)+' мест'+(t.parcel_weight_kg?' · '+esc(t.parcel_weight_kg)+' кг':'')+'</div>':'')+'<div class="task-bottom"><span class="status">'+(statuses[t.status]||esc(t.status))+'</span><span class="deadline">'+(t.deadline?'До '+esc(t.deadline):'Без срока')+'</span></div>'+(adminView&&t.assignee_name?'<div class="divider"></div><span class="muted">Исполнитель: '+esc(t.assignee_name)+'</span>':'')+(t.status==='done'&&t.actual_payment_kop!==null&&t.actual_payment_kop!==undefined?'<div class="muted" style="margin-top:8px">Фактически передано исполнителю: <b>'+rub(t.actual_payment_kop)+'</b></div>':'')+(action?'<div class="actions">'+action+'</div>':'')+(!marketTask?'<div class="muted" style="font-size:11px;margin-top:10px">Нажми на карточку, чтобы увидеть подробности</div>'+detail:'')+'</article>'
 }
 function bindTaskActions(){
  view.querySelectorAll('[data-claim]').forEach(b=>b.onclick=()=>claim(b.dataset.claim));
  view.querySelectorAll('[data-market-claim]').forEach(b=>b.onclick=()=>claimMarketTask(b.dataset.marketClaim));
- view.querySelectorAll('[data-submit]').forEach(b=>b.onclick=()=>submitForm(b.dataset.submit,b.dataset.market==='1'));
+ view.querySelectorAll('[data-submit]').forEach(b=>b.onclick=()=>submitForm(b.dataset.submit,b.dataset.market==='1',b.dataset.unitLabel||''));
  view.querySelectorAll('[data-payout-confirm]').forEach(b=>b.onclick=async()=>{
   const received=b.dataset.payoutConfirm==='yes';
   let comment='';
@@ -249,6 +251,11 @@ function bindTaskActions(){
   b.disabled=true;
   try{await api('/tasks/'+b.dataset.id+'/payout-confirmation',{method:'POST',body:JSON.stringify({received,comment})});toast(received?'Получение выплаты подтверждено':'Спор по выплате отправлен на модерацию');await showRoomTasks()}
   catch(e){toast(e.message);b.disabled=false}
+ });
+ view.querySelectorAll('[data-assignment-payout]').forEach(b=>b.onclick=async()=>{
+  const received=b.dataset.assignmentPayout==='yes';let comment='';
+  if(!received){comment=prompt('Опиши, почему выплата не получена.','')||'';if(!comment.trim())return}
+  try{await api('/assignments/'+b.dataset.assignmentId+'/payout-confirmation',{method:'POST',body:JSON.stringify({received,comment})});toast(received?'Получение выплаты подтверждено':'Спор отправлен на модерацию');await showRoomTasks()}catch(e){toast(e.message)}
  });
  view.querySelectorAll('[data-room-task-card]').forEach(card=>card.addEventListener('click',event=>{
   if(event.target.closest('button,a,input,select,textarea'))return;
@@ -379,10 +386,10 @@ async function showAdminHub(){
 async function claim(id){try{await api('/tasks/'+id+'/claim',{method:'POST'});await refreshMe();toast('Задача закреплена за тобой');setTab('profile')}catch(e){toast(e.message)}}
 async function claimMarketTask(id){try{await api('/market/tasks/'+id+'/claim',{method:'POST'});await refreshMe();toast('Задание закреплено за тобой');setTab('profile')}catch(e){toast(e.message)}}
 async function reviewMarketTask(id,decision){let comment='';if(decision!=='accept'){comment=prompt('Укажи комментарий или причину')||'';if(!comment.trim())return}const quality=decision==='accept'?(prompt('Качество: acceptable, good, excellent или outstanding','good')||'good'):'good';try{await api('/market/tasks/'+id+'/review',{method:'POST',body:JSON.stringify({decision,comment,quality})});toast('Решение сохранено');await refreshMe();setTab('profile')}catch(e){toast(e.message)}}
-function submitForm(id,market=false){
- document.body.insertAdjacentHTML('beforeend','<div class="modal-backdrop" id="submitbox"><section class="modal-sheet"><div class="eyebrow">TASK DELIVERY</div><h2>Сдать работу</h2><p class="muted">Коротко опиши, что сделано. Можно добавить ссылку.</p><textarea class="field" id="submission" placeholder="Результат, ссылка или комментарий"></textarea><div class="actions"><button class="btn" id="send">Отправить на проверку</button><button class="btn secondary" id="cancel-submit">Отмена</button></div></section>');
+function submitForm(id,market=false,unitLabel=''){
+ document.body.insertAdjacentHTML('beforeend','<div class="modal-backdrop" id="submitbox"><section class="modal-sheet"><div class="eyebrow">TASK DELIVERY</div><h2>Сдать работу</h2><p class="muted">Коротко опиши, что сделано. Можно добавить ссылку.</p>'+(unitLabel?'<label>Количество выполненных единиц ('+esc(unitLabel)+')</label><input class="field" id="submission-quantity" type="number" min="1" step="1" value="1">':'')+'<textarea class="field" id="submission" placeholder="Результат, ссылка или комментарий"></textarea><div class="actions"><button class="btn" id="send">Отправить на проверку</button><button class="btn secondary" id="cancel-submit">Отмена</button></div></section></div>');
  document.querySelector('#cancel-submit').onclick=()=>document.querySelector('#submitbox').remove();document.querySelector('#submitbox').onclick=e=>{if(e.target.id==='submitbox')e.target.remove()};
- document.querySelector('#send').onclick=async()=>{const body=document.querySelector('#submission').value.trim();if(!body)return toast('Добавь описание результата');try{await api((market?'/market/tasks/':'/tasks/')+id+'/submit',{method:'POST',body:JSON.stringify({body})});toast('Работа отправлена на проверку');await refreshMe();setTab('profile')}catch(e){toast(e.message)}};
+ document.querySelector('#send').onclick=async()=>{const body=document.querySelector('#submission').value.trim();if(!body)return toast('Добавь описание результата');const quantity=Number(document.querySelector('#submission-quantity')?.value||0);if(unitLabel&&(!Number.isInteger(quantity)||quantity<=0))return toast('Укажи корректное количество единиц');try{await api((market?'/market/tasks/':'/tasks/')+id+'/submit',{method:'POST',body:JSON.stringify({body,quantity})});toast('Работа отправлена на проверку');await refreshMe();setTab('profile')}catch(e){toast(e.message)}};
 }
 const MARKET_CATEGORY_OPTIONS = [
  'Маркетинг / SMM','Маркетинг / Контент','Маркетинг / Таргетированная реклама','Маркетинг / SEO','Маркетинг / Аналитика',
