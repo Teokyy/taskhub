@@ -618,7 +618,8 @@ def room_tasks(room_id: int, status: str = "available",
             item = dict(row)
             item["assignments"] = [dict(a) for a in conn.execute(
                 """SELECT a.*,u.first_name executor_name,u.username executor_username,
-                          p.status payout_status,p.executor_comment payout_comment,p.amount_kop payout_amount_kop
+                          p.status payout_status,p.executor_comment payout_comment,p.amount_kop payout_amount_kop,
+                          (SELECT s.body FROM submissions s WHERE s.assignment_id=a.id ORDER BY s.id DESC LIMIT 1) submission_body
                    FROM task_assignments a JOIN users u ON u.id=a.executor_id
                    LEFT JOIN task_assignment_payouts p ON p.assignment_id=a.id
                    WHERE a.task_id=? ORDER BY a.id""", (row["id"],)
