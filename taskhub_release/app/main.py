@@ -906,24 +906,48 @@ async def claim_room_task(room_id: int, task_id: int,
         except RoomError as error:
             room_error(error)
         task = conn.execute(
-            """SELECT * FROM tasks WHERE id=? AND room_id=? AND status='available'
-               AND moderation_status='approved'""", (task_id, room_id)
+            """SELECT * FROM tasks WHERE id=? AND room_id=?
+               AND status IN ('available','in_progress') AND moderation_status='approved'""",
+            (task_id, room_id)
         ).fetchone()
         if not task:
             raise HTTPException(409, "Задача недоступна")
         if task["created_by"] == account["id"]:
             raise HTTPException(403, "Нельзя взять собственную задачу")
-        cur = conn.execute(
-            """UPDATE tasks SET status='in_progress',assignee_id=?,updated_at=CURRENT_TIMESTAMP
-               WHERE id=? AND room_id=? AND status='available'""",
-            (account["id"], task_id, room_id),
-        )
-        if cur.rowcount != 1:
-            raise HTTPException(409, "Задача уже занята")
-        conn.execute(
-            """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status)
-               VALUES(?,?,'claimed','available','in_progress')""",
+        existing = conn.execute(
+            "SELECT id FROM task_assignments WHERE task_id=? AND executor_id=?",
             (task_id, account["id"]),
+        ).fetchone()
+        if existing:
+            raise HTTPException(409, "Ты уже взял эту задачу")
+        active_count = conn.execute(
+            """SELECT COUNT(*) n FROM task_assignments
+               WHERE task_id=? AND status IN ('in_progress','submitted','revision')""",
+            (task_id,),
+        ).fetchone()["n"]
+        if int(active_count) >= int(task["max_executors"] or 1):
+            raise HTTPException(409, "Все места исполнителей уже заняты")
+        if int(task["budget_reserved_kop"] or 0) <= 0:
+            raise HTTPException(409, "Лимит бюджета задачи исчерпан")
+        conn.execute(
+            """INSERT INTO task_assignments(task_id,executor_id,agreed_reward_kop)
+               VALUES(?,?,?)""",
+            (task_id, account["id"], int(task["reward_kop"] or 0)),
+        )
+        if task["assignee_id"] is None:
+            conn.execute(
+                "UPDATE tasks SET assignee_id=? WHERE id=? AND room_id=? AND assignee_id IS NULL",
+                (account["id"], task_id, room_id),
+            )
+        conn.execute(
+            """UPDATE tasks SET status='in_progress',updated_at=CURRENT_TIMESTAMP
+               WHERE id=? AND room_id=? AND status IN ('available','in_progress')""",
+            (task_id, room_id),
+        )
+        conn.execute(
+            """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status,details)
+               VALUES(?,?,'claimed',?,'in_progress',?)""",
+            (task_id, account["id"], task["status"], "assignment_created"),
         )
         title = task["title"]
     await notify_room(room_id, f"👀 Задачу «{title}» взяли в работу. Исполнитель: {account.get('first_name') or 'Участник'}")
@@ -941,24 +965,34 @@ async def submit_room_task(room_id: int, task_id: int, data: SubmitIn,
         except RoomError as error:
             room_error(error)
         task = conn.execute(
-            """SELECT * FROM tasks WHERE id=? AND room_id=? AND assignee_id=?
-               AND status IN ('in_progress','revision')""",
+            """SELECT t.*,a.id assignment_id,a.status assignment_status
+               FROM tasks t JOIN task_assignments a ON a.task_id=t.id
+               WHERE t.id=? AND t.room_id=? AND a.executor_id=?
+                 AND a.status IN ('in_progress','revision')""",
             (task_id, room_id, account["id"]),
         ).fetchone()
         if not task:
             raise HTTPException(409, "Нельзя сдать эту задачу")
         cur = conn.execute(
-            "INSERT INTO submissions(task_id,user_id,body) VALUES(?,?,?)",
-            (task_id, account["id"], data.body.strip()),
+            "INSERT INTO submissions(task_id,user_id,body,assignment_id) VALUES(?,?,?,?)",
+            (task_id, account["id"], data.body.strip(), task["assignment_id"]),
         )
         conn.execute(
-            "UPDATE tasks SET status='submitted',updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            """UPDATE task_assignments SET status='submitted',submitted_at=CURRENT_TIMESTAMP,
+               updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('in_progress','revision')""",
+            (task["assignment_id"],),
+        )
+        conn.execute(
+            """UPDATE tasks SET status=CASE
+                 WHEN EXISTS(SELECT 1 FROM task_assignments a WHERE a.task_id=tasks.id
+                             AND a.status IN ('in_progress','revision')) THEN 'in_progress'
+                 ELSE 'submitted' END,updated_at=CURRENT_TIMESTAMP WHERE id=?""",
             (task_id,),
         )
         conn.execute(
             """INSERT INTO task_events(task_id,actor_id,event_type,from_status,to_status,details)
                VALUES(?,?,'submitted',?,'submitted',?)""",
-            (task_id, account["id"], task["status"], f"submission_id={cur.lastrowid}"),
+            (task_id, account["id"], task["assignment_status"], f"assignment_id={task['assignment_id']};submission_id={cur.lastrowid}"),
         )
         title = task["title"]
         creator = conn.execute("SELECT telegram_id FROM users WHERE id=?", (task["created_by"],)).fetchone()
