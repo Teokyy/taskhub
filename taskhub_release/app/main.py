@@ -1171,14 +1171,20 @@ async def review_task_assignment(room_id: int, task_id: int, assignment_id: int,
             """SELECT COUNT(*) n FROM task_assignments WHERE task_id=?
                AND status NOT IN ('cancelled')""", (task_id,)
         ).fetchone()["n"]
+        accepted_count = conn.execute(
+            "SELECT COUNT(*) n FROM task_assignments WHERE task_id=? AND status='accepted'",
+            (task_id,),
+        ).fetchone()["n"]
         if int(active):
             task_status = "in_progress"
-        elif int(row["budget_reserved_kop"] or 0) <= (amount if data.decision == "accept" else 0):
-            task_status = "accepted" if data.decision == "accept" else "rejected"
+        elif (row["task_budget_cap_kop"] is not None
+              and int(row["budget_reserved_kop"] or 0) <= amount
+              and data.decision == "accept"):
+            task_status = "accepted"
         elif int(open_capacity) < int(row["max_executors"] or 1):
             task_status = "available"
         else:
-            task_status = "accepted" if data.decision == "accept" else "rejected"
+            task_status = "accepted" if int(accepted_count) else "rejected"
         if task_status in ("accepted", "rejected", "cancelled", "not_completed") and row["task_budget_cap_kop"] is not None:
             try:
                 release_task(conn, room_id, task_id, account["id"], "released")
