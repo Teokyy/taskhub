@@ -1926,7 +1926,6 @@ async def update_market_task(task_id: int, data: MarketTaskUpdate, x_telegram_in
                 "urgency":task["urgency"] if active_deal else data.urgency,
                 "fixed_reward_kop":task["fixed_reward_kop"] if active_deal else reward,
                 "task_mode":task["task_mode"] if active_deal else data.task_mode,
-                "city":task["city"] if active_deal else data.city.strip(),
                 "city":task["city"] if active_deal else data.city.strip()}
         for field,new_value in values.items():
             old_value=task[field]
