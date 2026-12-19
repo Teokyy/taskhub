@@ -957,8 +957,15 @@ async def claim_room_task(room_id: int, task_id: int,
         ).fetchone()["n"]
         if int(executor_count) >= int(task["max_executors"] or 1):
             raise HTTPException(409, "Все места исполнителей уже заняты")
-        if int(task["budget_reserved_kop"] or 0) <= 0:
-            raise HTTPException(409, "Лимит бюджета задачи исчерпан")
+        active_count = conn.execute(
+            """SELECT COUNT(*) n FROM task_assignments WHERE task_id=?
+               AND status IN ('in_progress','submitted','revision')""",
+            (task_id,),
+        ).fetchone()["n"]
+        minimum_payout = int(task["unit_rate_kop"] or 0) if task["pricing_model"] == "unit" else int(task["reward_kop"] or 0)
+        minimum_commitment = minimum_payout * (int(active_count) + 1)
+        if int(task["budget_reserved_kop"] or 0) < minimum_commitment:
+            raise HTTPException(409, "Остатка бюджета не хватит на минимальную выплату всем активным исполнителям")
         conn.execute(
             """INSERT INTO task_assignments(task_id,executor_id,agreed_reward_kop)
                VALUES(?,?,?)""",
@@ -1126,6 +1133,16 @@ async def review_task_assignment(room_id: int, task_id: int, assignment_id: int,
             else:
                 base_amount = int(row["agreed_reward_kop"] or row["reward_kop"] or 0)
             amount = int(round(base_amount * QUALITY_FACTORS[data.quality]))
+            other_active = conn.execute(
+                """SELECT COUNT(*) n FROM task_assignments
+                   WHERE task_id=? AND id<>?
+                     AND status IN ('in_progress','submitted','revision')""",
+                (task_id, assignment_id),
+            ).fetchone()["n"]
+            minimum_other = int(row["unit_rate_kop"] or 0) if row["pricing_model"] == "unit" else int(row["reward_kop"] or 0)
+            available_for_this = int(row["budget_reserved_kop"] or 0) - int(other_active) * minimum_other
+            if row["task_budget_cap_kop"] is not None and amount > available_for_this:
+                raise HTTPException(409, "Оплата превышает доступный лимит с учётом других исполнителей. Уменьши принятое количество.")
             try:
                 if row["task_budget_cap_kop"] is None:
                     release_task(conn, room_id, task_id, account["id"], "spent", amount)
