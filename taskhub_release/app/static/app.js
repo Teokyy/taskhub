@@ -509,12 +509,12 @@ async function showPayoutDisputes(){
  try{
   const rows=await api('/payout-disputes');
   view.innerHTML='<div class="section-head"><button class="btn ghost" id="admin-section-back">← Управление</button><h2>Споры по выплатам</h2><span>'+rows.length+'</span></div>'+
-   (rows.length?rows.map(p=>'<article class="panel"><div class="task-top"><b>'+esc(p.title)+'</b><span class="pill">Не получено</span></div><div class="muted">Исполнитель: '+esc(p.executor_name||p.executor_username||'Участник')+'</div><div class="muted">Сумма начисления: '+rub(p.reward_kop)+'</div><p style="white-space:pre-wrap">'+esc(p.executor_comment||'Без комментария')+'</p><div class="actions"><button class="btn" data-payout-resolve="confirm_paid" data-id="'+p.task_id+'">Подтвердить выплату</button><button class="btn secondary" data-payout-resolve="return_to_pending" data-id="'+p.task_id+'">Вернуть в ожидание выплаты</button></div></article>').join(''):empty('Споров нет','Все выплаты подтверждены или ожидают ответа.')) ;
+   (rows.length?rows.map(p=>'<article class="panel" '+(p.assignment_id?'data-assignment-id="'+p.assignment_id+'"':'')+'><div class="task-top"><b>'+esc(p.title)+'</b><span class="pill">Не получено</span></div><div class="muted">Исполнитель: '+esc(p.executor_name||p.executor_username||'Участник')+'</div><div class="muted">Сумма начисления: '+rub(p.reward_kop)+'</div><p style="white-space:pre-wrap">'+esc(p.executor_comment||'Без комментария')+'</p><div class="actions"><button class="btn" data-payout-resolve="confirm_paid" data-id="'+p.task_id+'">Подтвердить выплату</button><button class="btn secondary" data-payout-resolve="return_to_pending" data-id="'+p.task_id+'">Вернуть в ожидание выплаты</button></div></article>').join(''):empty('Споров нет','Все выплаты подтверждены или ожидают ответа.')) ;
   document.querySelector('#admin-section-back').onclick=showAdminHub;
   view.querySelectorAll('[data-payout-resolve]').forEach(b=>b.onclick=async()=>{
    let comment='';if(b.dataset.payoutResolve==='return_to_pending'){comment=prompt('Что нужно сделать для выплаты?')||'';if(!comment.trim())return}
    b.disabled=true;
-   try{await api('/payout-disputes/'+b.dataset.id+'/resolve',{method:'POST',body:JSON.stringify({decision:b.dataset.payoutResolve,comment})});toast('Решение по выплате сохранено');showPayoutDisputes()}
+   try{const card=b.closest('.panel'),assignmentId=card?.dataset.assignmentId;const path=assignmentId?'/assignment-payout-disputes/'+assignmentId+'/resolve':'/payout-disputes/'+b.dataset.id+'/resolve';await api(path,{method:'POST',body:JSON.stringify({decision:b.dataset.payoutResolve,comment})});toast('Решение по выплате сохранено');showPayoutDisputes()}
    catch(e){toast(e.message);b.disabled=false}
   });
  }catch(e){toast(e.message)}
