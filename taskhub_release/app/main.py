@@ -603,7 +603,7 @@ def room_tasks(room_id: int, status: str = "available",
         elif status == "available":
             rows = conn.execute(
                 """SELECT t.* FROM tasks t WHERE t.room_id=?
-                   AND t.status IN ('available','in_progress')
+                   AND t.status IN ('available','in_progress','submitted')
                    AND t.moderation_status='approved'
                    AND (SELECT COUNT(*) FROM task_assignments a WHERE a.task_id=t.id
                         AND a.status<>'cancelled') < t.max_executors
@@ -938,7 +938,7 @@ async def claim_room_task(room_id: int, task_id: int,
             room_error(error)
         task = conn.execute(
             """SELECT * FROM tasks WHERE id=? AND room_id=?
-               AND status IN ('available','in_progress') AND moderation_status='approved'""",
+               AND status IN ('available','in_progress','submitted') AND moderation_status='approved'""",
             (task_id, room_id)
         ).fetchone()
         if not task:
@@ -1257,7 +1257,7 @@ async def review_room_task(room_id: int, task_id: int, data: ReviewIn,
         except RoomError as error:
             room_error(error)
         task = conn.execute(
-            "SELECT * FROM tasks WHERE id=? AND room_id=? AND status='submitted'",
+            "SELECT * FROM tasks WHERE id=? AND room_id=? AND status='submitted' AND max_executors=1",
             (task_id, room_id),
         ).fetchone()
         if not task:
