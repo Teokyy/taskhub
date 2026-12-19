@@ -428,6 +428,7 @@ class MarketNotificationPrefs(BaseModel):
 
 class SubmitIn(BaseModel):
     body: str = Field(min_length=1, max_length=10000)
+    quantity: int = Field(default=0, ge=0, le=100000000)
 
 
 class ReviewIn(BaseModel):
@@ -980,14 +981,17 @@ async def submit_room_task(room_id: int, task_id: int, data: SubmitIn,
         ).fetchone()
         if not task:
             raise HTTPException(409, "Нельзя сдать эту задачу")
+        if task["pricing_model"] == "unit" and data.quantity <= 0:
+            raise HTTPException(422, "Укажи количество выполненных единиц")
         cur = conn.execute(
             "INSERT INTO submissions(task_id,user_id,body,assignment_id) VALUES(?,?,?,?)",
             (task_id, account["id"], data.body.strip(), task["assignment_id"]),
         )
         conn.execute(
-            """UPDATE task_assignments SET status='submitted',submitted_at=CURRENT_TIMESTAMP,
-               updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('in_progress','revision')""",
-            (task["assignment_id"],),
+            """UPDATE task_assignments SET status='submitted',requested_quantity=?,
+               submitted_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+               WHERE id=? AND status IN ('in_progress','revision')""",
+            (data.quantity, task["assignment_id"]),
         )
         conn.execute(
             """UPDATE tasks SET status=CASE
@@ -1035,7 +1039,7 @@ async def moderate_room_task(room_id: int, task_id: int, data: ModerationIn,
                 room_error(error)
             cur = conn.execute(
                 """UPDATE tasks SET status='available',moderation_status='approved',
-                   budget_reserved_kop=reward_kop,moderation_comment=?,moderated_by=?,
+                   moderation_comment=?,moderated_by=?,
                    moderated_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
                    WHERE id=? AND room_id=? AND status='pending'""",
                 (data.comment.strip(), account["id"], task_id, room_id),
