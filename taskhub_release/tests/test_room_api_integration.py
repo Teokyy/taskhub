@@ -958,6 +958,104 @@ class RoomApiIntegrationTests(unittest.TestCase):
         self.assertIn("idx_tasks_room_status", available_plan)
 
 
+    def test_multi_executor_unit_task_keeps_independent_reviews_and_task_cap(self):
+        owner = self.headers("owner-token")
+        worker = self.headers("worker-token")
+        reviewer = self.headers("reviewer-token")
+        room_id = self.client.get("/api/rooms", headers=owner).json()[0]["id"]
+        self.assertEqual(self.client.put(
+            f"/api/rooms/{room_id}/mode", headers=owner, json={"mode": "customer"}
+        ).status_code, 200)
+        for headers in (worker, reviewer):
+            self.assertEqual(self.client.put(
+                f"/api/rooms/{room_id}/mode", headers=headers, json={"mode": "executor"}
+            ).status_code, 200)
+
+        created = self.client.post(
+            f"/api/rooms/{room_id}/tasks", headers=owner,
+            json={"title": "Сделать ролики", "pricing_model": "unit",
+                  "unit_label": "ролик", "unit_rate_rub": 10,
+                  "task_budget_cap_rub": 100, "max_executors": 2},
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        task_id = created.json()["id"]
+        self.assertEqual(self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/moderate", headers=owner,
+            json={"decision": "approve", "comment": ""},
+        ).status_code, 200)
+
+        for headers in (worker, reviewer):
+            claimed = self.client.post(
+                f"/api/rooms/{room_id}/tasks/{task_id}/claim", headers=headers
+            )
+            self.assertEqual(claimed.status_code, 200, claimed.text)
+        third_claim = self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/claim", headers=owner
+        )
+        self.assertIn(third_claim.status_code, (403, 409))
+
+        first_submit = self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/submit", headers=worker,
+            json={"body": "Four short videos", "quantity": 4},
+        )
+        second_submit = self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/submit", headers=reviewer,
+            json={"body": "Six short videos", "quantity": 6},
+        )
+        self.assertEqual(first_submit.status_code, 200, first_submit.text)
+        self.assertEqual(second_submit.status_code, 200, second_submit.text)
+        with db.connect() as conn:
+            assignments = conn.execute(
+                "SELECT id,executor_id FROM task_assignments WHERE task_id=? ORDER BY id",
+                (task_id,),
+            ).fetchall()
+        assignment_ids = {row["executor_id"]: row["id"] for row in assignments}
+        first_review = self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/assignments/{assignment_ids[self.accounts['worker-token']['id']]}/review",
+            headers=owner, json={"decision": "accept", "approved_quantity": 3},
+        )
+        self.assertEqual(first_review.status_code, 200, first_review.text)
+        with db.connect() as conn:
+            after_first = conn.execute(
+                "SELECT budget_reserved_kop FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()["budget_reserved_kop"]
+        self.assertEqual(after_first, 7000)
+
+        second_review = self.client.post(
+            f"/api/rooms/{room_id}/tasks/{task_id}/assignments/{assignment_ids[self.accounts['reviewer-token']['id']]}/review",
+            headers=owner, json={"decision": "accept", "approved_quantity": 5},
+        )
+        self.assertEqual(second_review.status_code, 200, second_review.text)
+        with db.connect() as conn:
+            task = conn.execute(
+                "SELECT status,budget_reserved_kop FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
+            room = conn.execute(
+                "SELECT budget_reserved_kop,budget_spent_kop FROM rooms WHERE id=?", (room_id,)
+            ).fetchone()
+            payouts = conn.execute(
+                "SELECT executor_id,amount_kop,status FROM task_assignment_payouts WHERE task_id=? ORDER BY assignment_id",
+                (task_id,),
+            ).fetchall()
+        self.assertEqual(task["status"], "accepted")
+        self.assertEqual(task["budget_reserved_kop"], 0)
+        self.assertEqual(room["budget_spent_kop"], 8000)
+        self.assertEqual([row["amount_kop"] for row in payouts], [3000, 5000])
+        self.assertEqual([row["status"] for row in payouts], ["pending", "pending"])
+
+        confirmed = self.client.post(
+            f"/api/rooms/{room_id}/assignments/{assignment_ids[self.accounts['worker-token']['id']]}/payout-confirmation",
+            headers=worker, json={"received": True, "comment": ""},
+        )
+        self.assertEqual(confirmed.status_code, 200, confirmed.text)
+        with db.connect() as conn:
+            payout_states = [row["status"] for row in conn.execute(
+                "SELECT status FROM task_assignment_payouts WHERE task_id=? ORDER BY assignment_id",
+                (task_id,),
+            ).fetchall()]
+        self.assertEqual(payout_states, ["received", "pending"])
+
+
     def test_room_review_queue_uses_task_and_submission_indexes(self):
         with db.connect() as conn:
             plan = " ".join(
