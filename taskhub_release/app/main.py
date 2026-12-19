@@ -324,6 +324,8 @@ class TaskIn(BaseModel):
             raise ValueError("Лимит бюджета задания должен быть больше нуля")
         if self.max_executors > 1 and self.task_budget_cap_rub is None:
             raise ValueError("Для нескольких исполнителей задай лимит бюджета задачи")
+        if self.pricing_model == "fixed" and self.task_budget_cap_rub is not None and self.task_budget_cap_rub < int(self.reward_rub or 0):
+            raise ValueError("Лимит задания не может быть меньше фиксированной выплаты одному исполнителю")
         if self.pricing_model == "unit":
             if self.unit_rate_rub is None or self.unit_rate_rub <= 0:
                 raise ValueError("Для сдельной оплаты укажи ставку за единицу")
@@ -331,6 +333,8 @@ class TaskIn(BaseModel):
                 raise ValueError("Укажи, за какую единицу начисляется оплата")
             if self.task_budget_cap_rub is None or self.task_budget_cap_rub <= 0:
                 raise ValueError("Для сдельной оплаты задай положительный лимит бюджета задачи")
+            if self.task_budget_cap_rub < self.unit_rate_rub:
+                raise ValueError("Лимит задания не может быть меньше ставки за одну единицу")
         if self.difficulty not in DIFFICULTY_FACTORS:
             raise ValueError("Недопустимый коэффициент сложности")
         if self.urgency not in URGENCY_FACTORS:
