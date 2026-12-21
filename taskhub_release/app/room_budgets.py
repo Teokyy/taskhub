@@ -1,8 +1,8 @@
 """Transactional room, project and stage budget operations.
 
-Room budget is the hard global cap. Project stage allocations are ring-fenced
-inside the project cap; tasks attached to a stage consume the stage allocation,
-while direct project tasks consume the unallocated project balance.
+The room cap is monthly: open task reservations and unpaid salary obligations
+carry forward, while actual task and salary payments count in the month paid.
+Project stage allocations remain ring-fenced inside their project cap.
 All amounts are integer kopecks.
 """
 from __future__ import annotations
