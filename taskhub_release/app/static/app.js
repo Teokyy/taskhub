@@ -4,7 +4,7 @@ const initData=tg?.initData||'';
 const headers={'Content-Type':'application/json','X-Telegram-Init-Data':initData};
 const view=document.querySelector('#view');
 const startupParams=new URLSearchParams(window.location.search);
-let me=null,tab=['room','exchange','profile','chats'].includes(startupParams.get('tab'))?startupParams.get('tab'):'exchange',toastTimer,chatPollTimer=null,presenceTimer=null,presencePingInFlight=false,rooms=[],activeRoom=null,roomBudget=null,renderSequence=0;
+let me=null,tab=['room','exchange','vacancies','profile','chats'].includes(startupParams.get('tab'))?startupParams.get('tab'):'exchange',toastTimer,chatPollTimer=null,presenceTimer=null,presencePingInFlight=false,rooms=[],activeRoom=null,roomBudget=null,renderSequence=0;
 const rub=n=>(n/100).toLocaleString('ru-RU',{maximumFractionDigits:2})+' ₽';
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const isAdmin=()=>['owner','admin'].includes(activeRoom?.room_role);
@@ -300,6 +300,8 @@ async function render(){
   view.querySelectorAll('[data-filter]').forEach(b=>b.onclick=()=>{selected=b.dataset.filter;view.querySelectorAll('[data-filter]').forEach(x=>x.classList.toggle('active',x===b));draw()});
   document.querySelector('#task-search').oninput=draw;document.querySelector('#deadline-filter').onchange=draw;document.querySelector('#new-task')?.addEventListener('click',createForm);document.querySelector('#market-vacancies')?.addEventListener('click',showMarketVacancies);document.querySelector('#market-create-vacancy')?.addEventListener('click',()=>{if(!activeRoom)return toast('Сначала создай или выбери комнату');if(!isAdmin())return toast('Создавать вакансии может владелец или администратор комнаты');showRoomVacancies(true)});draw();
 
+ }else if(tab==='vacancies'){
+  await showVacanciesTab();
  }else if(tab==='profile'){
   view.innerHTML='<section class="hello"><h1>Профиль</h1><p>Твои задания, отклики, диалоги и репутация.</p></section><div class="panel muted">Загружаем профиль…</div>';
   let profile,ownedTasks,finance,roomTasks=[];try{[profile,ownedTasks,finance]=await Promise.all([api('/market/profile'),api('/market/tasks?status=mine&limit=100&offset=0'),api('/market/ledger')]);if(activeRoom?.id){try{roomTasks=await api('/rooms/'+activeRoom.id+'/tasks?status=mine')}catch(e){console.warn('ROOM_PROFILE_TASKS_LOAD_FAILED',e.message)}}}catch(e){if(renderToken===renderSequence)view.innerHTML=empty('Не удалось загрузить профиль',e.message,'<button class="btn secondary" onclick="render()">Повторить</button>');return}
@@ -476,6 +478,20 @@ async function showVacancyApplications(vacancyId){
   view.querySelectorAll('[data-vac-accept]').forEach(b=>b.onclick=async()=>{if(!confirm('Принять кандидата? Он станет участником комнаты, а оклад будет зарезервирован в бюджете.'))return;try{await api('/rooms/'+activeRoom.id+'/vacancies/'+vacancyId+'/applications/'+b.dataset.vacAccept+'/decision',{method:'POST',body:JSON.stringify({decision:'accepted'})});toast('Кандидат принят, оклад назначен');showVacancyApplications(vacancyId)}catch(e){toast(e.message)}});
   view.querySelectorAll('[data-vac-reject]').forEach(b=>b.onclick=async()=>{const note=prompt('Причина отказа (необязательно)','')||'';try{await api('/rooms/'+activeRoom.id+'/vacancies/'+vacancyId+'/applications/'+b.dataset.vacReject+'/decision',{method:'POST',body:JSON.stringify({decision:'rejected',note})});toast('Отклик отклонён');showVacancyApplications(vacancyId)}catch(e){toast(e.message)}});
  }catch(e){toast(e.message)}
+}
+async function showVacanciesTab(){
+ try{
+  view.innerHTML='<section class="hello"><div class="eyebrow">РАБОТА В TASKHUB</div><h1>Вакансии</h1><p>Открытые предложения из общей биржи и твоих рабочих комнат.</p></section><div class="panel muted">Загружаем вакансии…</div>';
+  const requests=[api('/market/vacancies?limit=100&offset=0'),...rooms.map(room=>api('/rooms/'+room.id+'/vacancies').then(rows=>rows.map(v=>({...v,room_name:room.name,room_id:room.id}))).catch(()=>[]))];
+  const results=await Promise.all(requests),byId=new Map();
+  for(const v of results[0]||[])byId.set(Number(v.id),{...v,visibility:'marketplace'});
+  for(const group of results.slice(1))for(const v of group)if(v.visibility!=='marketplace')byId.set(Number(v.id),v);
+  const rows=[...byId.values()].filter(v=>v.status==='open'&&Number(v.slots)>Number(v.hired_count||0));
+  const canCreate=!!activeRoom?.id&&isAdmin();
+  view.innerHTML='<section class="hello"><div class="eyebrow">РАБОТА В TASKHUB</div><h1>Вакансии</h1><p>Общая биржа и вакансии, доступные в твоих комнатах.</p>'+(canCreate?'<button class="btn secondary" id="vacancies-create">＋ Создать вакансию</button>':'')+'</section><div class="section-head"><h2>Открытые предложения</h2><span>'+rows.length+'</span></div>'+(rows.length?rows.map(v=>'<article class="panel"><div class="task-top"><span class="pill">'+(v.visibility==='marketplace'?'Общая биржа':'Комната · '+esc(v.room_name||'Рабочая комната'))+'</span><span class="price">'+Number(v.monthly_salary_rub).toLocaleString('ru-RU')+' ₽/мес.</span></div><h3>'+esc(v.title)+'</h3><p>'+esc(v.description)+'</p><div class="muted">Требования: '+esc(v.requirements||'не указаны')+'</div><div class="muted">График: '+esc(v.schedule||'не указан')+' · Свободных мест: '+Math.max(0,Number(v.slots)-Number(v.hired_count||0))+'</div>'+(v.my_application_status==='pending'?'<div class="actions"><span class="pill">Отклик отправлен</span></div>':Number(v.created_by)===Number(me?.user?.id)?'<div class="actions"><span class="pill">Твоя вакансия</span></div>':'<div class="actions"><button class="btn block" data-vac-apply="'+v.id+'">Откликнуться</button></div>')+'</article>').join(''):empty('Открытых вакансий пока нет','Когда появятся новые предложения, они будут здесь.')) ;
+  document.querySelector('#vacancies-create')?.addEventListener('click',()=>showRoomVacancies(true));
+  view.querySelectorAll('[data-vac-apply]').forEach(b=>b.onclick=async()=>{const message=prompt('Расскажи работодателю, почему ты подходишь на эту должность','')||'';try{await api('/vacancies/'+b.dataset.vacApply+'/apply',{method:'POST',body:JSON.stringify({message})});toast('Отклик отправлен');showVacanciesTab()}catch(e){toast(e.message)}});
+ }catch(e){toast('Не удалось загрузить вакансии: '+e.message)}
 }
 async function showMarketVacancies(){
  try{
