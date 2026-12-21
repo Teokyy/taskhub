@@ -586,9 +586,6 @@ def room_budget(room_id: int, x_telegram_init_data: str = Header(default="", ali
         ensure_rooms_schema(conn)
         try:
             require_room_member(conn, room_id, account["id"])
-            # Materialize this month's active salary obligations before exposing
-            # the room budget, so a month rollover cannot hide committed payroll.
-            list_salaries(conn, room_id)
             return get_budget(conn, room_id)
         except RoomError as error:
             room_error(error)
