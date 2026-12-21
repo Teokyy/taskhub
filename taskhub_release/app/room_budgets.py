@@ -192,6 +192,12 @@ def release_task(conn: sqlite3.Connection, room_id: int, task_id: int,
     actual_spent = amount if event_type == "spent" and spent_amount_kop is None else (int(spent_amount_kop or 0) if event_type == "spent" else 0)
     if actual_spent < 0:
         raise RoomError("Фактическая выплата не может быть отрицательной", 422)
+    if event_type == "spent":
+        current = get_budget(conn, room_id)
+        limit = current["limit_kop"]
+        projected = current["reserved_kop"] - amount + current["spent_kop"] + actual_spent
+        if limit is not None and projected > int(limit):
+            raise RoomError("Фактическая выплата превысит месячный лимит комнаты", 409)
     cur = conn.execute("""UPDATE tasks SET budget_reserved_kop=0
         WHERE id=? AND room_id=? AND budget_reserved_kop=?""", (task_id, room_id, amount))
     if cur.rowcount != 1:
