@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.room_budgets import get_budget, set_budget_limit, reserve_task, release_task
 from app.rooms import RoomError
+from app.room_salaries import ensure_salary_schema
 
 
 class RoomBudgetTests(unittest.TestCase):
@@ -13,6 +14,7 @@ class RoomBudgetTests(unittest.TestCase):
         self.conn = sqlite3.connect(":memory:")
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript("""
+            CREATE TABLE users(id INTEGER PRIMARY KEY, first_name TEXT, username TEXT, photo_url TEXT);
             CREATE TABLE rooms(id INTEGER PRIMARY KEY, budget_limit_kop INTEGER,
                 budget_reserved_kop INTEGER NOT NULL DEFAULT 0, budget_spent_kop INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE projects(id INTEGER PRIMARY KEY, room_id INTEGER,
@@ -38,6 +40,7 @@ class RoomBudgetTests(unittest.TestCase):
             INSERT INTO tasks(id,room_id,project_id) VALUES(13,1,20),(15,1,20);
             INSERT INTO tasks(id,room_id,project_id,stage_id) VALUES(14,1,20,30),(16,1,20,30);
         """)
+        ensure_salary_schema(self.conn)
 
     def tearDown(self):
         self.conn.close()
@@ -45,7 +48,8 @@ class RoomBudgetTests(unittest.TestCase):
     def test_reservation_reduces_available_budget(self):
         reserve_task(self.conn, 1, 10, 7000, 5)
         self.assertEqual(get_budget(self.conn, 1),
-                         {"limit_kop": 10000, "reserved_kop": 7000, "spent_kop": 0, "available_kop": 3000})
+                         {"limit_kop": 10000, "reserved_kop": 7000, "spent_kop": 0, "available_kop": 3000,
+                          "over_limit_kop": 0, "month": __import__("datetime").date.today().strftime("%Y-%m")})
 
     def test_reservation_cannot_exceed_limit(self):
         reserve_task(self.conn, 1, 10, 7000, 5)
@@ -71,7 +75,8 @@ class RoomBudgetTests(unittest.TestCase):
         self.assertEqual(release_task(self.conn, 1, 10, 5, "spent"), 7000)
         self.assertEqual(get_budget(self.conn, 1),
                          {"limit_kop": 10000, "reserved_kop": 0,
-                          "spent_kop": 7000, "available_kop": 3000})
+                          "spent_kop": 7000, "available_kop": 3000,
+                          "over_limit_kop": 0, "month": __import__("datetime").date.today().strftime("%Y-%m")})
         with self.assertRaises(RoomError):
             reserve_task(self.conn, 1, 11, 4000, 5)
 
