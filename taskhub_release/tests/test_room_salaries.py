@@ -89,6 +89,15 @@ class RoomSalaryTests(unittest.TestCase):
         self.assertEqual(budget["over_limit_kop"], 500000)
         self.assertEqual(budget["available_kop"], -500000)
 
+    def test_unpaid_previous_month_salary_carries_into_new_month(self):
+        set_salary(self.conn, 10, 2, 3000000, 1, date(2026, 12, 21))
+        budget = get_budget(self.conn, 10, date(2027, 1, 5))
+        self.assertEqual(budget["month"], "2027-01")
+        self.assertEqual(budget["reserved_kop"], 6000000)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM room_salary_periods").fetchone()[0], 2
+        )
+
     def test_employee_must_be_active_room_member(self):
         with self.assertRaises(RoomError):
             set_salary(self.conn, 10, 99, 3000000, 1, date(2026, 12, 21))
