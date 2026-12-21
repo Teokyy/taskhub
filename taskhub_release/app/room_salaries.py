@@ -10,6 +10,7 @@ import sqlite3
 from datetime import date
 
 from .rooms import RoomError
+from .room_budgets import get_budget
 
 
 def ensure_salary_schema(conn: sqlite3.Connection) -> None:
@@ -202,13 +203,4 @@ def mark_salary_paid(conn: sqlite3.Connection, room_id: int, period_id: int,
 
 
 def _budget_snapshot(conn: sqlite3.Connection, room_id: int) -> dict:
-    row = conn.execute(
-        "SELECT budget_limit_kop,budget_reserved_kop,budget_spent_kop FROM rooms WHERE id=?",
-        (room_id,),
-    ).fetchone()
-    limit = row["budget_limit_kop"]
-    reserved = int(row["budget_reserved_kop"] or 0)
-    spent = int(row["budget_spent_kop"] or 0)
-    return {"limit_kop": limit, "reserved_kop": reserved, "spent_kop": spent,
-            "available_kop": None if limit is None else int(limit)-reserved-spent,
-            "over_limit_kop": 0 if limit is None else max(0,reserved+spent-int(limit))}
+    return get_budget(conn, room_id)
