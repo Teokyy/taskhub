@@ -32,6 +32,10 @@ def get_budget(conn: sqlite3.Connection, room_id: int) -> dict:
     if not row:
         raise RoomError("Комната не найдена", 404)
     limit = row["budget_limit_kop"]
+    # Materialize current-month payroll before any budget decision, including
+    # task publication, so salary cannot be bypassed by avoiding the finance UI.
+    from .room_salaries import list_salaries
+    list_salaries(conn, room_id, today)
     task_reserved = conn.execute(
         "SELECT COALESCE(SUM(budget_reserved_kop),0) FROM tasks WHERE room_id=?",
         (room_id,),
