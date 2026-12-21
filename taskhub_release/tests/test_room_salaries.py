@@ -98,6 +98,13 @@ class RoomSalaryTests(unittest.TestCase):
             self.conn.execute("SELECT COUNT(*) FROM room_salary_periods").fetchone()[0], 2
         )
 
+    def test_outstanding_prior_salary_period_is_exposed_for_payment(self):
+        set_salary(self.conn, 10, 2, 3000000, 1, date(2026, 12, 21))
+        data = list_salaries(self.conn, 10, date(2027, 1, 5))
+        employee = next(item for item in data["employees"] if item["user_id"] == 2)
+        months = [period["period_start"][:7] for period in employee["unpaid_periods"]]
+        self.assertEqual(months, ["2026-12", "2027-01"])
+
     def test_employee_must_be_active_room_member(self):
         with self.assertRaises(RoomError):
             set_salary(self.conn, 10, 99, 3000000, 1, date(2026, 12, 21))
