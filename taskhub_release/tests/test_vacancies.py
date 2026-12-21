@@ -101,7 +101,7 @@ class VacancyHiringTests(unittest.TestCase):
                 (self.room_id, self.accounts["other"]["id"]),
             )
         sent = AsyncMock()
-        with patch.object(main, "notify_telegram", sent):
+        with patch.object(main, "_bot", object()), patch.object(main, "notify_telegram", sent):
             asyncio.run(main.notify_room_members(
                 self.room_id, "New vacancy", exclude_user_id=self.accounts["owner"]["id"]
             ))
