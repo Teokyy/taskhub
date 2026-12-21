@@ -160,12 +160,16 @@ def reserve_task(conn: sqlite3.Connection, room_id: int, task_id: int,
     if existing > 0 or (existing == 0 and amount_kop == 0 and task["status"] in ("available", "in_progress", "submitted", "revision")):
         return
     _reserve_project_scope(conn, project, stage, amount_kop)
-    cur = conn.execute("""UPDATE rooms SET budget_reserved_kop=budget_reserved_kop+?
-        WHERE id=? AND (budget_limit_kop IS NULL OR
-        budget_reserved_kop+budget_spent_kop+?<=budget_limit_kop)""",
-        (amount_kop, room_id, amount_kop))
+    current = get_budget(conn, room_id)
+    limit = current["limit_kop"]
+    if limit is not None and current["reserved_kop"] + current["spent_kop"] + amount_kop > int(limit):
+        raise RoomError("Недостаточно свободного бюджета комнаты на текущий месяц", 409)
+    cur = conn.execute(
+        "UPDATE rooms SET budget_reserved_kop=budget_reserved_kop+? WHERE id=?",
+        (amount_kop, room_id),
+    )
     if cur.rowcount != 1:
-        raise RoomError("Недостаточно свободного бюджета комнаты для публикации задачи", 409)
+        raise RoomError("Комната не найдена", 404)
     conn.execute("UPDATE tasks SET budget_reserved_kop=? WHERE id=? AND room_id=?",
                  (amount_kop, task_id, room_id))
     conn.execute("""INSERT INTO budget_events(room_id,task_id,actor_id,event_type,amount_kop)
@@ -191,10 +195,8 @@ def release_task(conn: sqlite3.Connection, room_id: int, task_id: int,
     cur = conn.execute(
         """UPDATE rooms SET budget_reserved_kop=budget_reserved_kop-?,
            budget_spent_kop=budget_spent_kop+?
-           WHERE id=? AND budget_reserved_kop>=?
-             AND (budget_limit_kop IS NULL OR
-                  budget_reserved_kop-?+budget_spent_kop+?<=budget_limit_kop)""",
-        (amount, actual_spent, room_id, amount, amount, actual_spent),
+           WHERE id=? AND budget_reserved_kop>=?""",
+        (amount, actual_spent, room_id, amount),
     )
     if cur.rowcount != 1:
         raise RoomError("Фактическая выплата превышает остаток бюджета комнаты", 409)
