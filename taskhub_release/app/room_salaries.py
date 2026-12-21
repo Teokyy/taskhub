@@ -91,7 +91,15 @@ def list_salaries(conn: sqlite3.Connection, room_id: int,
     result = []
     for contract in contracts:
         period = _ensure_current_period(conn, contract, today) if contract["status"] == "active" else None
-        result.append({**dict(contract), "current_period": dict(period) if period else None})
+        unpaid_periods = conn.execute(
+            """SELECT id,period_start,period_end,amount_kop,status
+               FROM room_salary_periods
+               WHERE contract_id=? AND status='reserved'
+               ORDER BY period_start""",
+            (contract["id"],),
+        ).fetchall()
+        result.append({**dict(contract), "current_period": dict(period) if period else None,
+                       "unpaid_periods": [dict(item) for item in unpaid_periods]})
     totals = conn.execute(
         """SELECT
              COALESCE(SUM(CASE WHEN status='reserved' THEN amount_kop ELSE 0 END),0) reserved_kop,
