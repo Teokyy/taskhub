@@ -1,8 +1,9 @@
+import asyncio
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
@@ -66,6 +67,47 @@ class VacancyHiringTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["id"]
+
+    def test_new_vacancy_notifies_active_room_members_but_not_publisher(self):
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO room_members(room_id,user_id,room_role,work_mode) VALUES(?,?,'member','executor')",
+                (self.room_id, self.accounts["candidate"]["id"]),
+            )
+            conn.execute(
+                "INSERT INTO room_members(room_id,user_id,room_role,work_mode) VALUES(?,?,'member','executor')",
+                (self.room_id, self.accounts["other"]["id"]),
+            )
+        notify_members = AsyncMock()
+        notify_group = AsyncMock()
+        with patch.object(main, "notify_room_members", notify_members), patch.object(main, "notify_room", notify_group):
+            vacancy_id = self.create_vacancy()
+        self.assertGreater(vacancy_id, 0)
+        notify_members.assert_awaited_once()
+        args, kwargs = notify_members.await_args
+        self.assertEqual(args[0], self.room_id)
+        self.assertIn("Community manager", args[1])
+        self.assertEqual(kwargs["exclude_user_id"], self.accounts["owner"]["id"])
+        notify_group.assert_not_awaited()
+
+    def test_notify_room_members_sends_dm_to_active_members_except_publisher(self):
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO room_members(room_id,user_id,room_role,work_mode) VALUES(?,?,'member','executor')",
+                (self.room_id, self.accounts["candidate"]["id"]),
+            )
+            conn.execute(
+                "INSERT INTO room_members(room_id,user_id,room_role,work_mode) VALUES(?,?,'member','executor')",
+                (self.room_id, self.accounts["other"]["id"]),
+            )
+        sent = AsyncMock()
+        with patch.object(main, "_bot", object()), patch.object(main, "notify_telegram", sent):
+            asyncio.run(main.notify_room_members(
+                self.room_id, "New vacancy", exclude_user_id=self.accounts["owner"]["id"]
+            ))
+        self.assertEqual(sent.await_count, 2)
+        recipients = {call.args[0] for call in sent.await_args_list}
+        self.assertEqual(recipients, {202, 303})
 
     def test_public_vacancy_acceptance_adds_member_and_salary(self):
         vacancy_id = self.create_vacancy()
