@@ -3,6 +3,7 @@ import unittest
 from datetime import date
 
 from app.room_salaries import ensure_salary_schema, list_salaries, set_salary, end_salary, mark_salary_paid
+from app.room_budgets import get_budget
 from app.rooms import RoomError
 
 
@@ -17,6 +18,10 @@ class RoomSalaryTests(unittest.TestCase):
             CREATE TABLE room_members(id INTEGER PRIMARY KEY, room_id INTEGER, user_id INTEGER, left_at TEXT);
             CREATE TABLE audit(id INTEGER PRIMARY KEY, actor_id INTEGER, action TEXT,
                 object_type TEXT, object_id INTEGER, details TEXT);
+            CREATE TABLE tasks(id INTEGER PRIMARY KEY, room_id INTEGER, budget_reserved_kop INTEGER DEFAULT 0);
+            CREATE TABLE budget_events(id INTEGER PRIMARY KEY, room_id INTEGER, task_id INTEGER,
+                actor_id INTEGER, event_type TEXT, amount_kop INTEGER, details TEXT DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
             INSERT INTO users VALUES(1,'Owner','owner',NULL),(2,'Worker','worker',NULL);
             INSERT INTO rooms VALUES(10,10000000,0,0);
             INSERT INTO room_members VALUES(1,10,1,NULL),(2,10,2,NULL);
@@ -59,6 +64,30 @@ class RoomSalaryTests(unittest.TestCase):
             "SELECT budget_reserved_kop FROM rooms WHERE id=10").fetchone()[0], 0)
         self.assertEqual(self.conn.execute(
             "SELECT status FROM room_salary_periods").fetchone()[0], "released")
+
+
+    def test_monthly_budget_counts_salary_and_current_month_task_spend(self):
+        set_salary(self.conn, 10, 2, 3000000, 1, date(2026, 12, 21))
+        self.conn.execute(
+            "INSERT INTO budget_events(room_id,event_type,amount_kop,created_at) VALUES(10,'spent',500000,'2026-12-10 12:00:00')"
+        )
+        self.conn.execute(
+            "INSERT INTO budget_events(room_id,event_type,amount_kop,created_at) VALUES(10,'spent',900000,'2026-11-30 12:00:00')"
+        )
+        budget = get_budget(self.conn, 10)
+        self.assertEqual(budget["month"], "2026-12")
+        self.assertEqual(budget["reserved_kop"], 3000000)
+        self.assertEqual(budget["spent_kop"], 500000)
+        self.assertEqual(budget["available_kop"], 6500000)
+
+    def test_monthly_budget_reports_deficit_without_hiding_it(self):
+        set_salary(self.conn, 10, 2, 3000000, 1, date(2026, 12, 21))
+        self.conn.execute(
+            "UPDATE rooms SET budget_limit_kop=2500000 WHERE id=10"
+        )
+        budget = get_budget(self.conn, 10)
+        self.assertEqual(budget["over_limit_kop"], 500000)
+        self.assertEqual(budget["available_kop"], -500000)
 
     def test_employee_must_be_active_room_member(self):
         with self.assertRaises(RoomError):
