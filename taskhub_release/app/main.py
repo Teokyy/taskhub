@@ -279,6 +279,25 @@ class RoomSalaryIn(BaseModel):
     monthly_amount_rub: int = Field(gt=0, le=100000000)
 
 
+class VacancyCreateIn(BaseModel):
+    title: str = Field(min_length=2, max_length=120)
+    description: str = Field(min_length=10, max_length=10000)
+    requirements: str = Field(default="", max_length=5000)
+    schedule: str = Field(default="", max_length=300)
+    monthly_salary_rub: int = Field(gt=0, le=100000000)
+    slots: int = Field(default=1, ge=1, le=100)
+    visibility: str = Field(default="room", pattern="^(room|marketplace)$")
+
+
+class VacancyApplicationIn(BaseModel):
+    message: str = Field(default="", max_length=3000)
+
+
+class VacancyDecisionIn(BaseModel):
+    decision: str = Field(pattern="^(accepted|rejected)$")
+    note: str = Field(default="", max_length=2000)
+
+
 class CriterionIn(BaseModel):
     title: str = Field(min_length=2, max_length=300)
     weight: int = Field(default=0, ge=0, le=100)
@@ -2625,3 +2644,279 @@ def ledger(x_telegram_init_data:str=Header(default="",alias="X-Telegram-Init-Dat
     account=user(x_telegram_init_data)
     with connect() as conn:
         return [dict(r) for r in conn.execute("SELECT l.*,t.title FROM ledger l LEFT JOIN tasks t ON t.id=l.task_id WHERE l.user_id=? ORDER BY l.id DESC",(account["id"],))]
+
+
+# Vacancy and hiring workflow. A vacancy always belongs to a room; public
+# marketplace vacancies are still tied to that room so accepting a candidate
+# can create membership and a salary contract atomically.
+def ensure_vacancies_schema(conn):
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS room_vacancies (
+        id INTEGER PRIMARY KEY,
+        room_id INTEGER NOT NULL REFERENCES rooms(id),
+        created_by INTEGER NOT NULL REFERENCES users(id),
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        requirements TEXT NOT NULL DEFAULT '',
+        schedule TEXT NOT NULL DEFAULT '',
+        monthly_salary_rub INTEGER NOT NULL CHECK(monthly_salary_rub>0),
+        slots INTEGER NOT NULL DEFAULT 1 CHECK(slots>0),
+        hired_count INTEGER NOT NULL DEFAULT 0 CHECK(hired_count>=0),
+        visibility TEXT NOT NULL DEFAULT 'room' CHECK(visibility IN ('room','marketplace')),
+        status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','closed')),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_room_vacancies_public
+      ON room_vacancies(visibility,status,created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_room_vacancies_room
+      ON room_vacancies(room_id,status,created_at DESC);
+    CREATE TABLE IF NOT EXISTS vacancy_applications (
+        id INTEGER PRIMARY KEY,
+        vacancy_id INTEGER NOT NULL REFERENCES room_vacancies(id),
+        applicant_id INTEGER NOT NULL REFERENCES users(id),
+        message TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending'
+          CHECK(status IN ('pending','accepted','rejected','withdrawn')),
+        decision_note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(vacancy_id,applicant_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_vacancy_applications_vacancy
+      ON vacancy_applications(vacancy_id,status,created_at DESC);
+    """)
+
+
+def _vacancy_dict(row):
+    item = dict(row)
+    item["monthly_salary_rub"] = int(item["monthly_salary_rub"])
+    return item
+
+
+@app.post("/api/rooms/{room_id}/vacancies")
+def create_room_vacancy(room_id: int, data: VacancyCreateIn,
+                        x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        ensure_vacancies_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+        except RoomError as error:
+            room_error(error)
+        cur = conn.execute(
+            """INSERT INTO room_vacancies
+               (room_id,created_by,title,description,requirements,schedule,monthly_salary_rub,slots,visibility)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (room_id, account["id"], data.title.strip(), data.description.strip(),
+             data.requirements.strip(), data.schedule.strip(), data.monthly_salary_rub,
+             data.slots, data.visibility),
+        )
+        return _vacancy_dict(conn.execute(
+            """SELECT v.*,r.name room_name,u.first_name employer_name
+               FROM room_vacancies v JOIN rooms r ON r.id=v.room_id
+               JOIN users u ON u.id=v.created_by WHERE v.id=?""", (cur.lastrowid,)
+        ).fetchone())
+
+
+@app.get("/api/rooms/{room_id}/vacancies")
+def list_room_vacancies(room_id: int,
+                        x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        ensure_vacancies_schema(conn)
+        try:
+            require_room_member(conn, room_id, account["id"])
+        except RoomError as error:
+            room_error(error)
+        admin_access = False
+        try:
+            require_room_admin(conn, room_id, account["id"])
+            admin_access = True
+        except RoomError:
+            pass
+        rows = conn.execute(
+            """SELECT v.*,r.name room_name,u.first_name employer_name,
+                      (SELECT COUNT(*) FROM vacancy_applications a
+                       WHERE a.vacancy_id=v.id AND a.status='pending') pending_count,
+                      (SELECT status FROM vacancy_applications a
+                       WHERE a.vacancy_id=v.id AND a.applicant_id=?) my_application_status
+               FROM room_vacancies v JOIN rooms r ON r.id=v.room_id
+               JOIN users u ON u.id=v.created_by
+               WHERE v.room_id=? AND (?=1 OR v.status='open')
+               ORDER BY v.created_at DESC""",
+            (account["id"], room_id, int(admin_access)),
+        ).fetchall()
+        return [_vacancy_dict(row) for row in rows]
+
+
+@app.get("/api/market/vacancies")
+def list_market_vacancies(limit: int = 50, offset: int = 0,
+                          x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    limit = max(1, min(limit, 100)); offset = max(0, offset)
+    with connect() as conn:
+        ensure_vacancies_schema(conn)
+        rows = conn.execute(
+            """SELECT v.*,r.name room_name,u.first_name employer_name,
+                      (SELECT COUNT(*) FROM vacancy_applications a
+                       WHERE a.vacancy_id=v.id AND a.status='pending') pending_count,
+                      (SELECT status FROM vacancy_applications a
+                       WHERE a.vacancy_id=v.id AND a.applicant_id=?) my_application_status
+               FROM room_vacancies v JOIN rooms r ON r.id=v.room_id
+               JOIN users u ON u.id=v.created_by
+               WHERE v.visibility='marketplace' AND v.status='open'
+                 AND v.hired_count<v.slots AND r.archived_at IS NULL
+               ORDER BY v.created_at DESC LIMIT ? OFFSET ?""",
+            (account["id"], limit, offset),
+        ).fetchall()
+        return [_vacancy_dict(row) for row in rows]
+
+
+@app.post("/api/vacancies/{vacancy_id}/apply")
+def apply_to_vacancy(vacancy_id: int, data: VacancyApplicationIn,
+                     x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    with connect() as conn:
+        ensure_vacancies_schema(conn)
+        vacancy = conn.execute("SELECT * FROM room_vacancies WHERE id=?", (vacancy_id,)).fetchone()
+        if not vacancy or vacancy["status"] != "open" or vacancy["hired_count"] >= vacancy["slots"]:
+            raise HTTPException(404, "Вакансия больше не принимает отклики")
+        if vacancy["created_by"] == account["id"]:
+            raise HTTPException(409, "Нельзя откликнуться на собственную вакансию")
+        if vacancy["visibility"] == "room":
+            try:
+                require_room_member(conn, vacancy["room_id"], account["id"])
+            except RoomError as error:
+                room_error(error)
+        existing = conn.execute(
+            "SELECT id,status FROM vacancy_applications WHERE vacancy_id=? AND applicant_id=?",
+            (vacancy_id, account["id"]),
+        ).fetchone()
+        if existing and existing["status"] == "pending":
+            raise HTTPException(409, "Ты уже откликнулся на эту вакансию")
+        if existing and existing["status"] == "accepted":
+            raise HTTPException(409, "Ты уже принят на эту вакансию")
+        if existing:
+            conn.execute(
+                """UPDATE vacancy_applications SET message=?,status='pending',decision_note='',
+                   updated_at=CURRENT_TIMESTAMP WHERE id=?""", (data.message.strip(), existing["id"])
+            )
+            application_id = existing["id"]
+        else:
+            cur = conn.execute(
+                "INSERT INTO vacancy_applications(vacancy_id,applicant_id,message) VALUES(?,?,?)",
+                (vacancy_id, account["id"], data.message.strip()),
+            )
+            application_id = cur.lastrowid
+        return {"ok": True, "application_id": application_id, "status": "pending"}
+
+
+@app.get("/api/rooms/{room_id}/vacancies/{vacancy_id}/applications")
+def list_vacancy_applications(room_id: int, vacancy_id: int,
+                              x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    with connect() as conn:
+        ensure_rooms_schema(conn); ensure_vacancies_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+        except RoomError as error:
+            room_error(error)
+        vacancy = conn.execute(
+            "SELECT id FROM room_vacancies WHERE id=? AND room_id=?", (vacancy_id, room_id)
+        ).fetchone()
+        if not vacancy:
+            raise HTTPException(404, "Вакансия не найдена")
+        rows = conn.execute(
+            """SELECT a.*,u.first_name,u.username,u.photo_url
+               FROM vacancy_applications a JOIN users u ON u.id=a.applicant_id
+               WHERE a.vacancy_id=? ORDER BY CASE a.status WHEN 'pending' THEN 0 ELSE 1 END,a.created_at DESC""",
+            (vacancy_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+@app.post("/api/rooms/{room_id}/vacancies/{vacancy_id}/applications/{application_id}/decision")
+def decide_vacancy_application(room_id: int, vacancy_id: int, application_id: int,
+                               data: VacancyDecisionIn,
+                               x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    with connect() as conn:
+        ensure_rooms_schema(conn); ensure_vacancies_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+        except RoomError as error:
+            room_error(error)
+        vacancy = conn.execute(
+            "SELECT * FROM room_vacancies WHERE id=? AND room_id=?", (vacancy_id, room_id)
+        ).fetchone()
+        application = conn.execute(
+            "SELECT * FROM vacancy_applications WHERE id=? AND vacancy_id=?",
+            (application_id, vacancy_id),
+        ).fetchone()
+        if not vacancy or not application:
+            raise HTTPException(404, "Вакансия или отклик не найдены")
+        if application["status"] != "pending":
+            raise HTTPException(409, "Этот отклик уже рассмотрен")
+        if data.decision == "rejected":
+            conn.execute(
+                """UPDATE vacancy_applications SET status='rejected',decision_note=?,
+                   updated_at=CURRENT_TIMESTAMP WHERE id=?""", (data.note.strip(), application_id)
+            )
+            return {"ok": True, "status": "rejected"}
+        if vacancy["status"] != "open" or vacancy["hired_count"] >= vacancy["slots"]:
+            raise HTTPException(409, "На вакансию больше нельзя принять кандидата")
+        candidate_id = application["applicant_id"]
+        member = conn.execute(
+            "SELECT id,left_at FROM room_members WHERE room_id=? AND user_id=?",
+            (room_id, candidate_id),
+        ).fetchone()
+        if member:
+            conn.execute(
+                """UPDATE room_members SET left_at=NULL,
+                   work_mode=CASE WHEN work_mode IS NULL THEN 'executor' ELSE work_mode END
+                   WHERE id=?""", (member["id"],)
+            )
+        else:
+            conn.execute(
+                "INSERT INTO room_members(room_id,user_id,room_role,work_mode) VALUES(?,?,'member','executor')",
+                (room_id, candidate_id),
+            )
+        set_salary(conn, room_id, candidate_id, int(vacancy["monthly_salary_rub"]) * 100,
+                   account["id"])
+        conn.execute(
+            """UPDATE vacancy_applications SET status='accepted',decision_note=?,
+               updated_at=CURRENT_TIMESTAMP WHERE id=?""", (data.note.strip(), application_id)
+        )
+        conn.execute(
+            "UPDATE vacancy_applications SET status='rejected',decision_note='Вакансия закрыта: выбран другой кандидат',updated_at=CURRENT_TIMESTAMP WHERE vacancy_id=? AND status='pending' AND id<>?",
+            (vacancy_id, application_id),
+        )
+        conn.execute(
+            """UPDATE room_vacancies SET hired_count=hired_count+1,
+               status=CASE WHEN hired_count+1>=slots THEN 'closed' ELSE status END,
+               updated_at=CURRENT_TIMESTAMP WHERE id=?""", (vacancy_id,)
+        )
+        return {"ok": True, "status": "accepted", "user_id": candidate_id,
+                "monthly_salary_rub": int(vacancy["monthly_salary_rub"])}
+
+
+@app.post("/api/rooms/{room_id}/vacancies/{vacancy_id}/close")
+def close_room_vacancy(room_id: int, vacancy_id: int,
+                       x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    with connect() as conn:
+        ensure_rooms_schema(conn); ensure_vacancies_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+        except RoomError as error:
+            room_error(error)
+        cur = conn.execute(
+            """UPDATE room_vacancies SET status='closed',updated_at=CURRENT_TIMESTAMP
+               WHERE id=? AND room_id=? AND status='open'""", (vacancy_id, room_id)
+        )
+        if not cur.rowcount:
+            raise HTTPException(404, "Открытая вакансия не найдена")
+        return {"ok": True, "status": "closed"}
