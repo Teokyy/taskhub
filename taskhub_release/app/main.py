@@ -2891,14 +2891,19 @@ def decide_vacancy_application(room_id: int, vacancy_id: int, application_id: in
                updated_at=CURRENT_TIMESTAMP WHERE id=?""", (data.note.strip(), application_id)
         )
         conn.execute(
-            "UPDATE vacancy_applications SET status='rejected',decision_note='Вакансия закрыта: выбран другой кандидат',updated_at=CURRENT_TIMESTAMP WHERE vacancy_id=? AND status='pending' AND id<>?",
-            (vacancy_id, application_id),
-        )
-        conn.execute(
             """UPDATE room_vacancies SET hired_count=hired_count+1,
                status=CASE WHEN hired_count+1>=slots THEN 'closed' ELSE status END,
                updated_at=CURRENT_TIMESTAMP WHERE id=?""", (vacancy_id,)
         )
+        remaining = int(vacancy["slots"]) - int(vacancy["hired_count"]) - 1
+        if remaining <= 0:
+            conn.execute(
+                """UPDATE vacancy_applications SET status='rejected',
+                   decision_note='Вакансия закрыта: выбраны другие кандидаты',
+                   updated_at=CURRENT_TIMESTAMP
+                   WHERE vacancy_id=? AND status='pending' AND id<>?""",
+                (vacancy_id, application_id),
+            )
         return {"ok": True, "status": "accepted", "user_id": candidate_id,
                 "monthly_salary_rub": int(vacancy["monthly_salary_rub"])}
 
