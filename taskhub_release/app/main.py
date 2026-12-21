@@ -217,7 +217,7 @@ async def block_legacy_global_api(request, call_next):
     # Onboarding and category endpoints are global account preferences, not legacy room data.
     if path.startswith((
         "/api/onboarding/", "/api/categories/", "/api/category-requests/",
-        "/api/market/tasks/", "/api/moderation/disputes/",
+        "/api/market/tasks/", "/api/moderation/disputes/", "/api/vacancies/",
     )):
         allowed.add(path)
     if path in ("/api/category-requests", "/api/moderation/disputes"):
