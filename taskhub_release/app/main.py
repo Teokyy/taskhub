@@ -972,7 +972,6 @@ async def create_room_task(room_id: int, data: TaskIn,
     if status == "pending":
         notification += " (ожидает модерации)"
     await notify_room_members(room_id, notification, exclude_user_id=account["id"])
-    await notify_room(room_id, notification)
     return created
 
 
@@ -2747,7 +2746,6 @@ async def create_room_vacancy(room_id: int, data: VacancyCreateIn,
     if created["slots"] > 1:
         notification += f"\nМест: {created['slots']}"
     await notify_room_members(room_id, notification, exclude_user_id=account["id"])
-    await notify_room(room_id, notification)
     return created
 
 
