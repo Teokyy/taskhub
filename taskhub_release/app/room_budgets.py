@@ -1,8 +1,8 @@
 """Transactional room, project and stage budget operations.
 
-Room budget is the hard global cap. Project stage allocations are ring-fenced
-inside the project cap; tasks attached to a stage consume the stage allocation,
-while direct project tasks consume the unallocated project balance.
+The room cap is monthly: open task reservations and unpaid salary obligations
+carry forward, while actual task and salary payments count in the month paid.
+Project stage allocations remain ring-fenced inside their project cap.
 All amounts are integer kopecks.
 """
 from __future__ import annotations
@@ -11,43 +11,70 @@ import sqlite3
 from .rooms import RoomError
 
 
-def set_budget_limit(conn: sqlite3.Connection, room_id: int, actor_id: int,
-                     limit_kop: int | None) -> dict:
-    if limit_kop is not None and limit_kop < 0:
-        raise RoomError("Лимит бюджета не может быть отрицательным", 422)
-    room = conn.execute(
-        "SELECT budget_reserved_kop,budget_spent_kop FROM rooms WHERE id=?", (room_id,)
-    ).fetchone()
-    if not room:
-        raise RoomError("Комната не найдена", 404)
-    committed = int(room["budget_reserved_kop"] or 0) + int(room["budget_spent_kop"] or 0)
-    if limit_kop is not None and limit_kop < committed:
-        raise RoomError(f"Лимит ниже уже занятой суммы ({committed} коп.)", 409)
-    cur = conn.execute(
-        """UPDATE rooms SET budget_limit_kop=?
-           WHERE id=? AND (? IS NULL OR budget_reserved_kop+budget_spent_kop<=?)""",
-        (limit_kop, room_id, limit_kop, limit_kop),
-    )
-    if cur.rowcount != 1:
-        raise RoomError("Лимит ниже уже занятой суммы", 409)
-    conn.execute("""INSERT INTO budget_events(room_id,actor_id,event_type,amount_kop,details)
-                    VALUES(?,?,'limit_changed',?,?)""",
-                 (room_id, actor_id, limit_kop or 0, "unlimited" if limit_kop is None else ""))
-    return get_budget(conn, room_id)
+def get_budget(conn: sqlite3.Connection, room_id: int, today=None) -> dict:
+    """Return the current calendar month's room budget.
 
-
-def get_budget(conn: sqlite3.Connection, room_id: int) -> dict:
+    Open task reservations carry into the current month; task payments are
+    counted in the month they are actually recorded. Salary periods are
+    counted in their own month and move from reserved to spent when paid.
+    Legacy room counters remain as historical totals and are not used here.
+    """
+    from datetime import date
+    today = today or date.today()
+    month_start = today.replace(day=1).isoformat()
+    if today.month == 12:
+        next_month = today.replace(year=today.year + 1, month=1, day=1).isoformat()
+    else:
+        next_month = today.replace(month=today.month + 1, day=1).isoformat()
     row = conn.execute(
-        "SELECT budget_limit_kop,budget_reserved_kop,budget_spent_kop FROM rooms WHERE id=?",
-        (room_id,),
+        "SELECT budget_limit_kop FROM rooms WHERE id=?", (room_id,)
     ).fetchone()
     if not row:
         raise RoomError("Комната не найдена", 404)
     limit = row["budget_limit_kop"]
-    reserved = int(row["budget_reserved_kop"] or 0)
-    spent = int(row["budget_spent_kop"] or 0)
+    # Materialize current-month payroll before any budget decision, including
+    # task publication, so salary cannot be bypassed by avoiding the finance UI.
+    from .room_salaries import list_salaries
+    list_salaries(conn, room_id, today)
+    task_reserved = conn.execute(
+        "SELECT COALESCE(SUM(budget_reserved_kop),0) FROM tasks WHERE room_id=?",
+        (room_id,),
+    ).fetchone()[0]
+    task_spent = conn.execute(
+        """SELECT COALESCE(SUM(amount_kop),0) FROM budget_events
+           WHERE room_id=? AND event_type='spent'
+             AND created_at>=? AND created_at<?""",
+        (room_id, month_start, next_month),
+    ).fetchone()[0]
+    salary = conn.execute(
+        """SELECT
+             COALESCE(SUM(CASE WHEN status='reserved' THEN amount_kop ELSE 0 END),0) reserved,
+             COALESCE(SUM(CASE WHEN status='paid' AND period_start=? THEN amount_kop ELSE 0 END),0) spent
+           FROM room_salary_periods WHERE room_id=?""",
+        (month_start, room_id),
+    ).fetchone()
+    reserved = int(task_reserved or 0) + int(salary["reserved"] or 0)
+    spent = int(task_spent or 0) + int(salary["spent"] or 0)
+    committed = reserved + spent
+    over = 0 if limit is None else max(0, committed - int(limit))
     return {"limit_kop": limit, "reserved_kop": reserved, "spent_kop": spent,
-            "available_kop": None if limit is None else int(limit) - reserved - spent}
+            "available_kop": None if limit is None else int(limit) - committed,
+            "over_limit_kop": over, "month": month_start[:7]}
+
+
+def set_budget_limit(conn: sqlite3.Connection, room_id: int, actor_id: int,
+                     limit_kop: int | None) -> dict:
+    if limit_kop is not None and limit_kop < 0:
+        raise RoomError("Лимит бюджета не может быть отрицательным", 422)
+    current = get_budget(conn, room_id)
+    committed = current["reserved_kop"] + current["spent_kop"]
+    if limit_kop is not None and limit_kop < committed:
+        raise RoomError(f"Лимит ниже уже занятой суммы ({committed} коп.)", 409)
+    conn.execute("UPDATE rooms SET budget_limit_kop=? WHERE id=?", (limit_kop, room_id))
+    conn.execute("""INSERT INTO budget_events(room_id,actor_id,event_type,amount_kop,details)
+                    VALUES(?,?,'limit_changed',?,?)""",
+                 (room_id, actor_id, limit_kop or 0, "unlimited" if limit_kop is None else ""))
+    return get_budget(conn, room_id)
 
 
 def _task_scope(conn: sqlite3.Connection, room_id: int, task_id: int):
@@ -137,12 +164,16 @@ def reserve_task(conn: sqlite3.Connection, room_id: int, task_id: int,
     if existing > 0 or (existing == 0 and amount_kop == 0 and task["status"] in ("available", "in_progress", "submitted", "revision")):
         return
     _reserve_project_scope(conn, project, stage, amount_kop)
-    cur = conn.execute("""UPDATE rooms SET budget_reserved_kop=budget_reserved_kop+?
-        WHERE id=? AND (budget_limit_kop IS NULL OR
-        budget_reserved_kop+budget_spent_kop+?<=budget_limit_kop)""",
-        (amount_kop, room_id, amount_kop))
+    current = get_budget(conn, room_id)
+    limit = current["limit_kop"]
+    if limit is not None and current["reserved_kop"] + current["spent_kop"] + amount_kop > int(limit):
+        raise RoomError("Недостаточно свободного бюджета комнаты на текущий месяц", 409)
+    cur = conn.execute(
+        "UPDATE rooms SET budget_reserved_kop=budget_reserved_kop+? WHERE id=?",
+        (amount_kop, room_id),
+    )
     if cur.rowcount != 1:
-        raise RoomError("Недостаточно свободного бюджета комнаты для публикации задачи", 409)
+        raise RoomError("Комната не найдена", 404)
     conn.execute("UPDATE tasks SET budget_reserved_kop=? WHERE id=? AND room_id=?",
                  (amount_kop, task_id, room_id))
     conn.execute("""INSERT INTO budget_events(room_id,task_id,actor_id,event_type,amount_kop)
@@ -161,6 +192,12 @@ def release_task(conn: sqlite3.Connection, room_id: int, task_id: int,
     actual_spent = amount if event_type == "spent" and spent_amount_kop is None else (int(spent_amount_kop or 0) if event_type == "spent" else 0)
     if actual_spent < 0:
         raise RoomError("Фактическая выплата не может быть отрицательной", 422)
+    if event_type == "spent":
+        current = get_budget(conn, room_id)
+        limit = current["limit_kop"]
+        projected = current["reserved_kop"] - amount + current["spent_kop"] + actual_spent
+        if limit is not None and projected > int(limit):
+            raise RoomError("Фактическая выплата превысит месячный лимит комнаты", 409)
     cur = conn.execute("""UPDATE tasks SET budget_reserved_kop=0
         WHERE id=? AND room_id=? AND budget_reserved_kop=?""", (task_id, room_id, amount))
     if cur.rowcount != 1:
@@ -168,10 +205,8 @@ def release_task(conn: sqlite3.Connection, room_id: int, task_id: int,
     cur = conn.execute(
         """UPDATE rooms SET budget_reserved_kop=budget_reserved_kop-?,
            budget_spent_kop=budget_spent_kop+?
-           WHERE id=? AND budget_reserved_kop>=?
-             AND (budget_limit_kop IS NULL OR
-                  budget_reserved_kop-?+budget_spent_kop+?<=budget_limit_kop)""",
-        (amount, actual_spent, room_id, amount, amount, actual_spent),
+           WHERE id=? AND budget_reserved_kop>=?""",
+        (amount, actual_spent, room_id, amount),
     )
     if cur.rowcount != 1:
         raise RoomError("Фактическая выплата превышает остаток бюджета комнаты", 409)

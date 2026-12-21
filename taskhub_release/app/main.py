@@ -24,6 +24,7 @@ from .db import connect, init_db
 from .rooms import (RoomError, create_room as create_room_record, list_rooms, set_work_mode as set_room_work_mode, require_admin as require_room_admin, require_member as require_room_member, require_mode as require_room_mode)
 from .room_task_actions import router as room_task_actions_router
 from .room_budgets import get_budget, set_budget_limit, reserve_task, release_task
+from .room_salaries import ensure_salary_schema, list_salaries, set_salary, end_salary, mark_salary_paid
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -273,6 +274,11 @@ class RoomBudgetIn(BaseModel):
     limit_rub: int | None = Field(default=None, ge=0, le=1000000000)
 
 
+class RoomSalaryIn(BaseModel):
+    user_id: int = Field(gt=0)
+    monthly_amount_rub: int = Field(gt=0, le=100000000)
+
+
 class CriterionIn(BaseModel):
     title: str = Field(min_length=2, max_length=300)
     weight: int = Field(default=0, ge=0, le=100)
@@ -452,6 +458,7 @@ def ensure_rooms_schema(conn):
                 f"Версия схемы комнат {version!r}, ожидается {SCHEMA_VERSION}. "
                 "Нужна проверенная миграция.",
             )
+        ensure_salary_schema(conn)
         return
 
     # A genuinely fresh installation can bootstrap the room schema in place.
@@ -466,6 +473,7 @@ def ensure_rooms_schema(conn):
         "INSERT OR IGNORE INTO schema_migrations(version,name) VALUES(?,?)",
         (SCHEMA_VERSION, "fresh_install_rooms_schema"),
     )
+    ensure_salary_schema(conn)
 
 
 def room_error(error: RoomError):
@@ -516,6 +524,59 @@ def disconnect_room_telegram(room_id: int, x_telegram_init_data: str = Header(de
         conn.execute("DELETE FROM telegram_room_links WHERE room_id=?", (room_id,))
         conn.execute("DELETE FROM telegram_room_link_codes WHERE room_id=?", (room_id,))
         return {"ok": True}
+
+
+@app.get("/api/rooms/{room_id}/salaries")
+def room_salaries(room_id: int, x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+            return list_salaries(conn, room_id)
+        except RoomError as error:
+            room_error(error)
+
+
+@app.put("/api/rooms/{room_id}/salaries")
+def update_room_salary(room_id: int, data: RoomSalaryIn,
+                       x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+            result = set_salary(conn, room_id, data.user_id,
+                                data.monthly_amount_rub * 100, account["id"])
+            return result
+        except RoomError as error:
+            room_error(error)
+
+
+@app.delete("/api/rooms/{room_id}/salaries/{user_id}")
+def stop_room_salary(room_id: int, user_id: int,
+                     x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+            return {"budget": end_salary(conn, room_id, user_id)}
+        except RoomError as error:
+            room_error(error)
+
+
+@app.post("/api/rooms/{room_id}/salary-periods/{period_id}/pay")
+def pay_room_salary(room_id: int, period_id: int,
+                    x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+    account = user(x_telegram_init_data)
+    with connect() as conn:
+        ensure_rooms_schema(conn)
+        try:
+            require_room_admin(conn, room_id, account["id"])
+            return {"budget": mark_salary_paid(conn, room_id, period_id, account["id"])}
+        except RoomError as error:
+            room_error(error)
 
 
 @app.get("/api/rooms/{room_id}/budget")
