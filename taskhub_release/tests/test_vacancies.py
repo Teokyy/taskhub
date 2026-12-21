@@ -88,7 +88,7 @@ class VacancyHiringTests(unittest.TestCase):
         self.assertEqual(args[0], self.room_id)
         self.assertIn("Community manager", args[1])
         self.assertEqual(kwargs["exclude_user_id"], self.accounts["owner"]["id"])
-        notify_group.assert_awaited_once()
+        notify_group.assert_not_awaited()
 
     def test_notify_room_members_sends_dm_to_active_members_except_publisher(self):
         with db.connect() as conn:
