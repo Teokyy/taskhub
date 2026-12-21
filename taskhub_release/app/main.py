@@ -78,6 +78,26 @@ async def expire_overdue_tasks():
 
 
 
+async def notify_room_members(room_id: int | None, message: str, exclude_user_id: int | None = None):
+    """Notify active room members in their Telegram DMs, excluding the publisher."""
+    if not room_id or not _bot:
+        return
+    try:
+        with connect() as conn:
+            rows = conn.execute(
+                """SELECT u.telegram_id FROM room_members rm
+                   JOIN users u ON u.id=rm.user_id
+                   WHERE rm.room_id=? AND rm.left_at IS NULL
+                     AND u.telegram_id IS NOT NULL
+                     AND (? IS NULL OR rm.user_id<>?)""",
+                (room_id, exclude_user_id, exclude_user_id),
+            ).fetchall()
+        for row in rows:
+            await notify_telegram(row["telegram_id"], message)
+    except Exception:
+        log.exception("TELEGRAM_ROOM_MEMBERS_NOTIFICATION_FAILED room_id=%s", room_id)
+
+
 async def notify_room(room_id: int | None, message: str):
     """Best-effort notification to the Telegram group linked to a room."""
     if not room_id or not _bot:
@@ -948,7 +968,11 @@ async def create_room_task(room_id: int, data: TaskIn,
             (cur.lastrowid, account["id"], status, f"room_id={room_id}"),
         )
         created = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (cur.lastrowid,)).fetchone())
-    await notify_room(room_id, f"🆕 Новая задача: «{created['title']}»" + (" (ожидает модерации)" if status == "pending" else ""))
+    notification = f"🆕 Новая задача в комнате: «{created['title']}»"
+    if status == "pending":
+        notification += " (ожидает модерации)"
+    await notify_room_members(room_id, notification, exclude_user_id=account["id"])
+    await notify_room(room_id, notification)
     return created
 
 
@@ -2695,8 +2719,8 @@ def _vacancy_dict(row):
 
 
 @app.post("/api/rooms/{room_id}/vacancies")
-def create_room_vacancy(room_id: int, data: VacancyCreateIn,
-                        x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
+async def create_room_vacancy(room_id: int, data: VacancyCreateIn,
+                              x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data")):
     account = user(x_telegram_init_data)
     with connect() as conn:
         ensure_rooms_schema(conn)
@@ -2713,11 +2737,18 @@ def create_room_vacancy(room_id: int, data: VacancyCreateIn,
              data.requirements.strip(), data.schedule.strip(), data.monthly_salary_rub,
              data.slots, data.visibility),
         )
-        return _vacancy_dict(conn.execute(
+        created = _vacancy_dict(conn.execute(
             """SELECT v.*,r.name room_name,u.first_name employer_name
                FROM room_vacancies v JOIN rooms r ON r.id=v.room_id
                JOIN users u ON u.id=v.created_by WHERE v.id=?""", (cur.lastrowid,)
         ).fetchone())
+    notification = f"👥 Новая вакансия в комнате: «{created['title']}»"
+    notification += f"\nОплата: {created['monthly_salary_rub']} ₽/мес."
+    if created["slots"] > 1:
+        notification += f"\nМест: {created['slots']}"
+    await notify_room_members(room_id, notification, exclude_user_id=account["id"])
+    await notify_room(room_id, notification)
+    return created
 
 
 @app.get("/api/rooms/{room_id}/vacancies")
