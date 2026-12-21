@@ -45,9 +45,9 @@ def get_budget(conn: sqlite3.Connection, room_id: int) -> dict:
     salary = conn.execute(
         """SELECT
              COALESCE(SUM(CASE WHEN status='reserved' THEN amount_kop ELSE 0 END),0) reserved,
-             COALESCE(SUM(CASE WHEN status='paid' THEN amount_kop ELSE 0 END),0) spent
-           FROM room_salary_periods WHERE room_id=? AND period_start=?""",
-        (room_id, month_start),
+             COALESCE(SUM(CASE WHEN status='paid' AND period_start=? THEN amount_kop ELSE 0 END),0) spent
+           FROM room_salary_periods WHERE room_id=?""",
+        (month_start, room_id),
     ).fetchone()
     reserved = int(task_reserved or 0) + int(salary["reserved"] or 0)
     spent = int(task_spent or 0) + int(salary["spent"] or 0)
