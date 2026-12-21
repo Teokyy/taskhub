@@ -11,7 +11,7 @@ import sqlite3
 from .rooms import RoomError
 
 
-def get_budget(conn: sqlite3.Connection, room_id: int) -> dict:
+def get_budget(conn: sqlite3.Connection, room_id: int, today=None) -> dict:
     """Return the current calendar month's room budget.
 
     Open task reservations carry into the current month; task payments are
@@ -20,7 +20,7 @@ def get_budget(conn: sqlite3.Connection, room_id: int) -> dict:
     Legacy room counters remain as historical totals and are not used here.
     """
     from datetime import date
-    today = date.today()
+    today = today or date.today()
     month_start = today.replace(day=1).isoformat()
     if today.month == 12:
         next_month = today.replace(year=today.year + 1, month=1, day=1).isoformat()
